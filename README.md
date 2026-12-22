@@ -15,6 +15,9 @@ Profile on Token Standard V2", which is approved. It contains:
 - a registry server that gives wallets what they need to accept and transfer items;
 - a TypeScript reader that turns ledger data into items for a wallet, with no dependencies.
 
+**This is a pre-1.0 reference for DevNet. It has not been audited.** Read
+[TRUST-BOUNDARY.md](TRUST-BOUNDARY.md) before you build on it.
+
 **It is for** issuers of unique items, and for developers of wallets, indexers and venues that
 handle them.
 

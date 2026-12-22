@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # Install the Daml Package Manager (dpm) and every Daml SDK version named in the packages' daml.yaml files.
 #
-# Each SDK release tarball is downloaded directly and its SHA-256 is checked against dpm-sdks.sha256 before it is
-# extracted or run. Nothing is piped into a shell. A version or platform with no pinned checksum fails the install.
-# To pin a new SDK version, add one line per platform to dpm-sdks.sha256 (sha256sum format).
+# Each SDK tarball's SHA-256 is checked against dpm-sdks.sha256 before it is extracted or run. A version or platform
+# with no pinned checksum fails the install. To pin a new SDK version, add one line per platform (sha256sum format).
 set -euo pipefail
 
 cd "$(dirname "$0")/.."

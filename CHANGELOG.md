@@ -144,7 +144,8 @@ Daml code imports them:
 
 ## 0.0.3
 
-Never deployed to a network or published publicly. The changes that 0.1.0 lists were made in it.
+Never deployed to a network or published publicly. The changes that 0.1.0 lists were made in it,
+except pre-approvals, which are new in 0.1.0.
 
 ## 0.0.2
 

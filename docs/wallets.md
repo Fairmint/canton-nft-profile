@@ -357,6 +357,12 @@ standard leaves this contract to each registry. The reference has `NftPreapprova
 Submit it as the account's owner, and its provider if it has one.
 [issuing.md](issuing.md#pre-approval) explains the fields.
 
+**Check the package.** Use this template only for a registry whose items come from
+`NftProfileReference-v01`; for any other registry it has no effect. The user's participant needs
+version 0.1.0 or later. Require that the package id in the prepared transaction, or in the created
+event, is one of those in the [README](../README.md#packages-and-package-ids). If a registry has its
+own pre-approval template, review its code first: it runs with the user's authority.
+
 List the user's pre-approvals with a filter on this template, so that the user can end one. To end
 it, exercise `NftPreapproval_Cancel` with `party` set to the user. Neither step needs the registry's
 server. Items that have arrived stay.
@@ -370,6 +376,8 @@ this step:
 - **Say what the user agrees to:** any item of the named collections, soulbound and revocable ones
   too. With `collectionIds` set to `null`, that is every collection, also later ones. Say whether it
   covers transfers from other holders (`coversTransfers`), and when it ends (`expiresAt`).
+- **Show the open offers first.** The registry can also use it to accept an offer that is already
+  open, and an open transfer if it covers transfers. Let the user reject the unwanted ones before.
 - **Say who sees it:** the registry. When it is used, also the registry's operators and the sender.
 - **Check the signatories** of each item that arrives, as of any other item (see
   [Safety checks](#safety-checks)).

@@ -1,0 +1,387 @@
+-- | How the reference implementation treats pending transfers, mint offers and allocations: what an
+-- instruction shows of its item, what the registry may do once one has lapsed, committed
+-- allocations, and the sale of a new item from the registry's own inventory.
+module NftConformance.TestReferenceItems where
+
+import DA.Assert ((===))
+import DA.Foldable (forA_)
+import DA.Optional (isNone, isSome)
+import DA.TextMap qualified as TextMap
+import DA.Time (addRelTime, days, microseconds)
+
+import Daml.Script
+
+import Splice.Api.Token.MetadataV1
+import Splice.Api.Token.HoldingV2 qualified as V2
+import Splice.Api.Token.TransferInstructionV1 qualified as V1
+import Splice.Api.Token.TransferInstructionV2 qualified as V2
+import Splice.Api.Token.AllocationV2 qualified as AllocationV2
+import Splice.Api.Token.AllocationInstructionV2 qualified as AllocationInstructionV2
+import Splice.TokenStandard.Utils (basicAccount, nonIteratedAllocation, reasonFromMeta, receiverSide, senderSide)
+
+import Nft.Profile.Utils
+import Nft.Profile.Reference
+import Nft.Profile.Conformance
+import NftConformance.TestReference
+
+
+-- What an instruction shows
+----------------------------
+
+-- | Start a pending transfer and return its instruction.
+openTransfer : Registry -> Adapter -> Party -> Party -> ContractId V2.Holding -> Script (ContractId V2.TransferInstruction)
+openTransfer registry adapter sender receiver holdingCid = do
+  (pending, _) <- submitChecked adapter =<<
+    transferVia (factoryOf registry) [sender] =<< basicTransfer sender receiver holdingCid
+  case pending.output of
+    V2.TransferInstructionResult_Pending cid -> pure cid
+    other -> fail ("expected a pending transfer, got " <> show other)
+
+-- | A receiver reads what it is offered from the token-standard view of its instruction, in V2 and
+-- V1, for a mint offer and for a transfer: the item's `cip-133/nft-*` metadata, its mode, and
+-- `revocable` if the item declares it. `transfer` stays as the sender requested it.
+test_instruction_shows_the_item : Script ()
+test_instruction_shows_the_item = do
+  registry <- setupRegistry "iv" True
+  alice <- allocateParty "iv-alice"
+  bob <- allocateParty "iv-bob"
+  let shown tokenId extra = Metadata with
+        values = TextMap.union
+          (TextMap.delete "example.com/edition" (posterMeta tokenId).values)
+          (TextMap.fromList extra)
+      check receiver cid expected = do
+        Some v2 <- queryInterfaceContractId @V2.TransferInstruction receiver cid
+        v2.meta === expected
+        Some v1 <- queryInterfaceContractId @V1.TransferInstruction receiver
+          (coerceInterfaceContractId cid : ContractId V1.TransferInstruction)
+        forA_ (TextMap.toList expected.values) \(key, value) ->
+          TextMap.lookup key v1.meta.values === Some value
+        pure v2
+  forA_
+    [ ("1", transferable, [(instructionModeKey, "transferable"), (instructionRevocableKey, "false")])
+    , ("2", transferableRevocable, [(instructionModeKey, "transferable"), (instructionRevocableKey, "true")])
+    , ("3", (transferable with revocable = None), [(instructionModeKey, "transferable")])
+    ] $ \(tokenId, nft, keys) -> do
+      let adapter = referenceAdapter "iv" registry "posters" nft
+      (offerCid, _) <- submitChecked adapter =<< adapter.offerMint (basicAccount alice) tokenId
+      _ <- check alice offerCid (shown tokenId keys)
+      holdingCid <- acceptVia adapter alice offerCid
+      transferCid <- openTransfer registry adapter alice bob holdingCid
+      instruction <- check bob transferCid (shown tokenId keys)
+      instruction.transfer.meta === emptyMetadata
+      -- The receiver sees the item only through the instruction, until it accepts.
+      Some contract <- queryContractId bob (coerceContractId transferCid : ContractId NftTransferInstruction)
+      fmap (.nft) contract.item === Some nft
+      fmap (.meta) contract.item === Some (posterMeta tokenId)
+      contract.mintItem === None
+      _ <- acceptVia adapter bob transferCid
+      pure ()
+  let licences = referenceAdapter "iv" registry "licences" soulbound
+  (offerCid, _) <- submitChecked licences =<< licences.offerMint (basicAccount alice) "4"
+  _ <- check alice offerCid $ shown "4"
+    [(instructionModeKey, "soulbound"), (instructionRevocableKey, "true")]
+  pure ()
+
+-- | An instruction created by an earlier version of the package has no `item`. It shows no item
+-- metadata, and it is accepted, rejected, withdrawn and expired as any other. An `item` that is
+-- not the locked holding's is refused.
+test_instruction_without_item : Script ()
+test_instruction_without_item = do
+  registry <- setupRegistry "iw" True
+  let adapter = referenceAdapter "iw" registry "posters" transferable
+      registrySide = registry.admin :: registry.operators
+  alice <- allocateParty "iw-alice"
+  bob <- allocateParty "iw-bob"
+  let withItem tokenId change = do
+        holdingCid <- issue adapter alice tokenId
+        cid <- openTransfer registry adapter alice bob holdingCid
+        let instructionCid = coerceContractId cid : ContractId NftTransferInstruction
+        Some instruction <- queryContractId alice instructionCid
+        changed <- submit (actAs (alice :: registrySide)) do
+          archiveCmd instructionCid *> createCmd (change instruction)
+        pure (toInterfaceContractId @V2.TransferInstruction changed)
+      withoutItem tokenId = withItem tokenId (\instruction -> instruction with item = None)
+      extraArgsOf (args : ChoiceArgs) = ExtraArgs with context = args.context; meta = emptyMetadata
+  accepted <- withoutItem "1"
+  Some instruction <- queryInterfaceContractId @V2.TransferInstruction bob accepted
+  instruction.meta === emptyMetadata
+  _ <- acceptVia adapter bob accepted
+  rejected <- withoutItem "2"
+  args <- instructionArgsOf registry rejected
+  _ <- submitChecked adapter Submission with
+    submitters = [bob]
+    disclosures = args.disclosures
+    commands = exerciseCmd rejected V2.TransferInstruction_Reject with actors = [bob]; extraArgs = extraArgsOf args
+  withdrawn <- withoutItem "3"
+  args <- instructionArgsOf registry withdrawn
+  _ <- submitChecked adapter Submission with
+    submitters = [alice]
+    disclosures = args.disclosures
+    commands = exerciseCmd withdrawn V2.TransferInstruction_Withdraw with actors = [alice]; extraArgs = extraArgsOf args
+  misdescribed <- withItem "4" \instruction -> instruction with
+    item = fmap (\item -> item with nft = item.nft with revocable = Some True) instruction.item
+  args <- instructionArgsOf registry misdescribed
+  mustFailWithMessage "does not match the transfer" Submission with
+    submitters = [bob]
+    disclosures = args.disclosures
+    commands = exerciseCmd misdescribed V2.TransferInstruction_Accept with actors = [bob]; extraArgs = extraArgsOf args
+  expired <- withoutItem "5"
+  passTime (days 1)
+  _ <- submitChecked adapter (expire registry expired)
+  pure ()
+
+
+-- Lapsed transfers and offers
+------------------------------
+
+expire : Registry -> ContractId V2.TransferInstruction -> Submission V2.TransferInstructionResult
+expire registry cid = Submission with
+  submitters = [registry.admin]
+  disclosures = []
+  commands = exerciseCmd (coerceContractId cid : ContractId NftTransferInstruction)
+    NftTransferInstruction_Expire with rulesCid = registry.rulesCid
+
+-- | The registry closes a transfer from its deadline on, and not a microsecond before: accepting and
+-- expiring never overlap. The item is unlocked to its sender unchanged, and can then be updated
+-- and moved. Nobody else expires it.
+test_expire_transfer : Script ()
+test_expire_transfer = do
+  forA_ [("t", transferable), ("r", transferableRevocable)] \(suffix, nft) -> do
+    let label = "ix-" <> suffix
+    registry <- setupRegistry label True
+    let adapter = referenceAdapter label registry "posters" nft
+    alice <- allocateParty (label <> "-alice")
+    bob <- allocateParty (label <> "-bob")
+    holdingCid <- issue adapter alice "1"
+    before <- holdingOf alice holdingCid
+    transferCid <- openTransfer registry adapter alice bob holdingCid
+    Some instruction <- queryInterfaceContractId @V2.TransferInstruction alice transferCid
+    [(lockedCid, _)] <- queryInterface @V2.Holding alice
+    mustFailWithMessage "has not expired" (expire registry transferCid)
+    setTime (instruction.transfer.executeBefore `addRelTime` negate (microseconds 1))
+    mustFailWithMessage "has not expired" (expire registry transferCid)
+    setTime instruction.transfer.executeBefore
+    args <- instructionArgsOf registry transferCid
+    mustFailWithMessage "the transfer has expired" Submission with
+      submitters = [bob]
+      disclosures = args.disclosures
+      commands = exerciseCmd transferCid V2.TransferInstruction_Accept with
+        actors = [bob]
+        extraArgs = ExtraArgs with context = args.context; meta = emptyMetadata
+    mustFail "the receiver expiring a transfer" (expire registry transferCid) with
+      submitters = [bob]; disclosures = args.disclosures
+    mustFail "the sender expiring a transfer" (expire registry transferCid) with
+      submitters = [alice]; disclosures = args.disclosures
+    other <- setupRegistry (label <> "-other") True
+    otherRules <- rulesDisclosure other
+    mustFail "expiring with another registry's rules" Submission with
+      submitters = [registry.admin]
+      disclosures = [otherRules]
+      commands = exerciseCmd (coerceContractId transferCid : ContractId NftTransferInstruction)
+        NftTransferInstruction_Expire with rulesCid = other.rulesCid
+    (result, changes) <- submitChecked adapter (expire registry transferCid)
+    result.output === V2.TransferInstructionResult_Failed
+    [unlockedCid] <- pure result.senderChangeCids
+    [change] <- pure changes
+    change.inputHoldingCids === [lockedCid]
+    change.transferLegSides === []
+    reasonFromMeta change.extraArgs.meta === "transfer expired"
+    after <- holdingOf alice unlockedCid
+    after === before
+    expectArchived adapter [alice, bob] transferCid
+    mustFail "expiring a transfer twice" (expire registry transferCid)
+    update <- optional (fail "update") pure adapter.updateContent
+    (updatedCid, _) <- submitChecked adapter =<< update unlockedCid (posterMeta "1-v2")
+    _ <- submitChecked adapter =<< transferVia (factoryOf registry) [alice, bob] =<< basicTransfer alice bob updatedCid
+    pure ()
+
+-- | A lapsed mint offer is closed the same way. It issues nothing, and an enforced id stays used.
+test_expire_mint_offer : Script ()
+test_expire_mint_offer = do
+  registry <- setupRegistry "iy" True
+  let adapter = referenceAdapter "iy" registry "domains" enforced
+  alice <- allocateParty "iy-alice"
+  (offerCid, _) <- submitChecked adapter =<< adapter.offerMint (basicAccount alice) "1"
+  mustFailWithMessage "has not expired" (expire registry offerCid)
+  passTime (days 1)
+  (result, changes) <- submitChecked adapter (expire registry offerCid)
+  result.output === V2.TransferInstructionResult_Failed
+  result.senderChangeCids === []
+  length changes === 0
+  expectArchived adapter [alice] offerCid
+  held <- queryInterface @V2.Holding alice
+  held === []
+  mustFailWithMessage "was already issued" =<< adapter.offerMint (basicAccount alice) "1"
+
+
+-- Committed allocations
+------------------------
+
+-- | A committed allocation holds its item until its deadline: the owner cannot withdraw it. With no
+-- deadline, neither the owner nor the registry can ever end it, only the executors.
+test_committed_allocation : Script ()
+test_committed_allocation = do
+  registry <- setupRegistry "ic" True
+  let adapter = referenceAdapter "ic" registry "posters" transferable
+  alice <- allocateParty "ic-alice"
+  bob <- allocateParty "ic-bob"
+  venue <- allocateParty "ic-venue"
+  let allocateCommitted tokenId deadline = do
+        holdingCid <- issue adapter alice tokenId
+        settlement <- settlementInfo venue ("committed " <> tokenId)
+        factory <- allocationFactoryOf registry
+        now <- getTime
+        let requestedAt = now `addRelTime` negate (days 1)
+            leg = AllocationV2.TransferLeg "leg" (basicAccount alice) (basicAccount bob) 1.0
+              (nftInstrumentId registry.admin "posters" tokenId).id emptyMetadata
+        (result, _) <- submitChecked adapter Submission with
+          submitters = [alice]
+          disclosures = factory.disclosures
+          commands = exerciseCmd factory.factoryCid AllocationInstructionV2.AllocationFactory_Allocate with
+            settlement
+            allocation = (allocationSpec registry.admin alice deadline [senderSide leg]) with committed = True
+            requestedAt
+            inputHoldingCids = [holdingCid]
+            extraArgs = ExtraArgs with context = factory.context; meta = emptyMetadata
+            actors = [alice]
+        let AllocationInstructionV2.AllocationInstructionResult_Completed cid = result.output
+        -- `createdAt` is the time the authorizer gave, not the ledger time.
+        Some allocation <- queryInterfaceContractId @AllocationV2.Allocation alice cid
+        allocation.createdAt === requestedAt
+        pure cid
+      withdraw cid = do
+        args <- allocationArgsOf registry cid
+        pure Submission with
+          submitters = [alice]
+          disclosures = args.disclosures
+          commands = exerciseCmd cid AllocationV2.Allocation_Withdraw with
+            actors = [alice]
+            extraArgs = ExtraArgs with context = args.context; meta = emptyMetadata
+      cancel cid actor = do
+        args <- allocationArgsOf registry cid
+        pure Submission with
+          submitters = [actor]
+          disclosures = args.disclosures
+          commands = exerciseCmd cid AllocationV2.Allocation_Cancel with
+            actors = [actor]
+            extraArgs = ExtraArgs with context = args.context; meta = emptyMetadata
+  now <- getTime
+  dated <- allocateCommitted "1" (Some (now `addRelTime` days 1))
+  open <- allocateCommitted "2" None
+  mustFail "withdrawing a committed allocation before its deadline" =<< withdraw dated
+  mustFail "withdrawing a committed allocation without a deadline" =<< withdraw open
+  passTime (days 4000)
+  _ <- submitChecked adapter =<< withdraw dated
+  mustFail "withdrawing a committed allocation without a deadline, much later" =<< withdraw open
+  mustFail "the registry cancelling an allocation without a deadline" =<< cancel open registry.admin
+  _ <- submitChecked adapter =<< cancel open venue
+  held <- queryInterface @V2.Holding alice
+  [ () | (_, Some holding) <- held, isSome holding.lock, isNone (holding.lock >>= (.expiresAt)) ] === []
+
+
+-- Primary sale
+---------------
+
+-- | Selling a new item against payment. A settlement leg cannot come from the mint account, so the
+-- registry first issues the item to its own account, its inventory, and allocates it from there:
+--
+-- 1. The registry offers the item to its own account and accepts the offer.
+-- 2. The registry allocates the item to the buyer, and an account for the payment.
+-- 3. The buyer allocates the payment, and its account for the item.
+-- 4. The executor settles both sides in one transaction: one `SettlementFactory_SettleBatch` on each
+--    token's registry. If either fails, neither happens.
+--
+-- The payment here is an item of a second registry, a voucher. Any CIP-0112 token takes its place:
+-- only the factory, the instrument id and the amount of the payment leg differ. Here the registry
+-- is also the executor; a venue can be.
+test_primary_sale_from_inventory : Script ()
+test_primary_sale_from_inventory = do
+  registry <- setupRegistry "is" True
+  payments <- setupRegistry "is-pay" True
+  let sale = referenceAdapter "is" registry "posters" transferable
+      vouchers = referenceAdapter "is-pay" payments "posters" transferable
+      seller = registry.admin
+  buyer <- allocateParty "is-buyer"
+  voucherCid <- issue vouchers buyer "voucher"
+  -- 1. Mint to inventory.
+  inventoryCid <- issue sale seller "1"
+  -- 2 and 3. Both sides allocate both legs, each to the leg's own registry.
+  settlement <- settlementInfo seller "sale of poster 1"
+  now <- getTime
+  let deadline = Some (now `addRelTime` days 1)
+      itemLeg = AllocationV2.TransferLeg "item" (basicAccount seller) (basicAccount buyer) 1.0
+        (nftInstrumentId registry.admin "posters" "1").id emptyMetadata
+      paymentLeg = AllocationV2.TransferLeg "payment" (basicAccount buyer) (basicAccount seller) 1.0
+        (nftInstrumentId payments.admin "posters" "voucher").id emptyMetadata
+  itemOut <- allocateFor sale seller settlement deadline [senderSide itemLeg] [inventoryCid]
+  paymentIn <- allocateFor vouchers seller settlement deadline [receiverSide paymentLeg] []
+  paymentOut <- allocateFor vouchers buyer settlement deadline [senderSide paymentLeg] [voucherCid]
+  itemIn <- allocateFor sale buyer settlement deadline [receiverSide itemLeg] []
+  -- 4. Settle.
+  itemFactory <- settlementFactoryOf registry [itemOut, itemIn]
+  paymentFactory <- settlementFactoryOf payments [paymentOut, paymentIn]
+  let settle factory leg allocations =
+        exerciseCmd factory.factoryCid AllocationV2.SettlementFactory_SettleBatch with
+          settlement
+          transferLegs = [leg]
+          allocations = map nonIteratedAllocation allocations
+          actors = [seller]
+          extraArgs = ExtraArgs with context = factory.context; meta = emptyMetadata
+      disclosures = itemFactory.disclosures <> paymentFactory.disclosures
+  -- With the buyer's payment allocation missing from its batch, the item does not move either.
+  mustFail "delivering the item without the payment" Submission with
+    submitters = [seller]
+    disclosures
+    commands = settle itemFactory itemLeg [itemOut, itemIn] *> settle paymentFactory paymentLeg [paymentIn]
+  _ <- submitChecked sale Submission with
+    submitters = [seller]
+    disclosures
+    commands = settle itemFactory itemLeg [itemOut, itemIn] *> settle paymentFactory paymentLeg [paymentOut, paymentIn]
+  [(boughtCid, Some bought)] <- queryInterface @V2.Holding buyer
+  bought.instrumentId === nftInstrumentId registry.admin "posters" "1"
+  bought.meta === posterMeta "1"
+  bought.lock === None
+  nft <- nftOf buyer boughtCid
+  nft === transferable
+  sellerSees <- queryInterface @V2.Holding seller
+  [ holding.instrumentId | (_, Some holding) <- sellerSees, holding.account == basicAccount seller ] ===
+    [nftInstrumentId payments.admin "posters" "voucher"]
+
+
+-- What a buyer sees
+--------------------
+
+-- | A receipt allocation binds only the instrument id. The buyer sees neither the seller's holding nor
+-- the allocated item, and the registry can still change the content until the seller allocates the
+-- item. What is delivered is the content at that moment.
+test_receipt_allocation_shows_no_item : Script ()
+test_receipt_allocation_shows_no_item = do
+  registry <- setupRegistry "ib" True
+  let adapter = referenceAdapter "ib" registry "posters" transferableRevocable
+  seller <- allocateParty "ib-seller"
+  buyer <- allocateParty "ib-buyer"
+  venue <- allocateParty "ib-venue"
+  itemCid <- issue adapter seller "1"
+  item <- holdingOf seller itemCid
+  settlement <- settlementInfo venue "ib-1"
+  let leg = itemLeg "leg" seller buyer item
+  received <- allocateFor adapter buyer settlement None [receiverSide leg] []
+  let Some update = adapter.updateContent
+  (changedCid, _) <- submitChecked adapter =<< update itemCid (posterMeta "changed")
+  sent <- allocateFor adapter seller settlement None [senderSide leg] [changedCid]
+  holdings <- query @NftHolding buyer
+  holdings === []
+  allocated <- query @NftAllocatedItem buyer
+  allocated === []
+  factory <- settlementFactoryOf registry [sent, received]
+  _ <- submitChecked adapter Submission with
+    submitters = [venue]
+    disclosures = factory.disclosures
+    commands = exerciseCmd factory.factoryCid AllocationV2.SettlementFactory_SettleBatch with
+      settlement
+      transferLegs = [leg]
+      allocations = map nonIteratedAllocation [sent, received]
+      actors = [venue]
+      extraArgs = ExtraArgs with context = factory.context; meta = emptyMetadata
+  [(_, Some delivered)] <- queryInterface @V2.Holding buyer
+  delivered.meta === posterMeta "changed"

@@ -1,0 +1,157 @@
+# Changelog
+
+This file lists what changed in the Daml packages, by version. `NftProfileUtils-v01` and
+`NftProfileReference-v01` share a version number, and the section titles below are that number. The
+two interface packages are frozen at 0.0.1. The conformance suite starts at the same number, 0.1.0,
+but may change without the other two. The registry server has none: it belongs to the packages it is
+published with. The TypeScript reader has its own number.
+
+**0.1.0 is the first public release.** If you start with it, you need only its package ids. No
+earlier version was published publicly. Versions 0.0.1 and 0.0.2 were test versions on DevNet. They
+are described because contracts created by them may exist there, and because later versions must
+stay compatible with them. Version 0.0.3 was never deployed to a network, so it is not in the table
+below.
+
+See [Versioning](CONTRIBUTING.md#versioning) for what a version number means and what an upgrade may
+change.
+
+## Package ids
+
+A template or interface is this code only if its package id is in this table. The same list is in
+[`released-packages.json`](released-packages.json) for programs, and `npm run check:package-ids`
+compares it with the DARs you built.
+
+| Package | Version | Package id | SHA-256 of the DAR | SDK |
+| --- | --- | --- | --- | --- |
+| `fairmint-placeholder-splice-api-token-non-fungible-v1` | 0.0.1 | `d5b22f5f1ff8f54e88068f7799205dc6078bff7b55123e6b13ce9a6e18af75a9` | `1fbf08756ff4d86a43ae67c562d0155a2cf3a2d22f3869b774875826dcb8d66b` | 3.4.10 |
+| `fairmint-placeholder-splice-api-credential-record-v1` | 0.0.1 | `91d3e010334fe872dca8e746e248694e2772263dbc3060061e2d9649e24f8734` | `60304e602ea8a34dee36775312182d12e22ad52035f6ae8f798ac9db5f9db322` | 3.4.10 |
+| `NftProfileUtils-v01` | 0.0.2 | `3d49c5d4057d3278186fd43c4ae63e7e56d328d6b57994eb65a8229d7c138308` | `89075bcf0c1f85d207564ba9ae64afdff090606dacd1e0dd61b92d8dd4c1d2b6` | 3.4.10 |
+| `NftProfileUtils-v01` | 0.1.0 | `b9f2582a1327a3c7976b0fffbc7f5a31d42761353b42b51c7c5182dbabfb0bf1` | `9fdf99c69bc4943f4b6b4685f119841cea77fe80566742ddc22b09e24f66454d` | 3.4.10 |
+| `NftProfileReference-v01` | 0.0.2 | `d69a59c7b8b9f594b93ccedbb174ef56642c2cc1ea0f1fcf48ae8b316302046b` | `ac32adeea835c3ff8dd08fcad7172bc28b3b8449c7817d3e2f342d8bac33b50c` | 3.4.10 |
+| `NftProfileReference-v01` | 0.1.0 | `39ff501d7b77f2c9ee7128b9567fa6f9c6885a85c79ff6b14e2c57e7aa0d5d7a` | `2ade08783c81e5a25b93ff50b4ae0916924bedfbec8eefad6e1cb15e3fdc6f78` | 3.4.10 |
+| `NftProfileConformance-v01` | 0.1.0 | `4339e7d068c026eb845ab232962417435ad8713339421aaa244c9abdca7ef84c` | `0d73e3d0f8a19f2555bb8603ead660a3aa09588e9a08978b34ff07d28080799b` | 3.4.10 |
+
+## 0.1.0
+
+### Changes since 0.0.2
+
+**Reference registry, `NftProfileReference-v01`**
+
+- `NftRulesProposal` sets up a registry with independent operators, who approve one by one instead
+  of in one submission.
+- `NftRules_UpdateSettings` changes the operators and the burn policy.
+  `NftCollection_ReplaceOperators` and `NftHolding_ReplaceOperators` then move existing contracts to
+  the new operators.
+- `NftOperatorChangeProposal` and `NftOperatorChange` collect the signatures for such a change once,
+  so that they are not needed again for each item.
+- `NftRules_DeclareCollections` and `NftRules_OfferMints` do several collections or mint offers in
+  one transaction. A batch updates the uniqueness record of each collection once.
+- `NftTransferInstruction_Expire` lets the registry close a transfer or mint offer that has passed
+  its `executeBefore`. The item of a transfer is unlocked in its sender's account.
+- A pending transfer has a new field `item`, so the receiver can read what it is offered. The
+  token-standard view of a transfer or mint offer shows the item's `cip-133/nft-*` keys, its mode
+  and whether it is revocable, in `meta`.
+- Choices compare the ledger time only with deadlines and no longer read the current time. A
+  transaction can be prepared and signed well before it is submitted, as far as these choices are
+  concerned.
+- An instrument id that contains the full party id of the receiving account's owner or provider is
+  refused.
+
+**Helpers, `NftProfileUtils-v01`**
+
+- `instrumentIdPrivacyProblems` finds the party id of an account in an instrument id.
+- `nftViewProblems` checks an item's `Nft` view. It was in the reference package.
+- `contentChangeProblems` also refuses a change of `revocable` or `supersedes`.
+- `nftMetaProblems` accepts an empty `cip-133/nft-description`, so an item may have one.
+
+**Conformance suite, `NftProfileConformance-v01`**
+
+- The first release of the suite. It checks any implementation of the profile through an adapter,
+  and reports each named check as passed, failed, warned or skipped. `minimalAdapter` is the
+  shortest way to start, and
+  [`Test/daml/NftConformance/ExampleAdapter.daml`](Test/daml/NftConformance/ExampleAdapter.daml) is
+  a small worked example. Rules the profile only recommends are warnings, unless the adapter sets
+  `strict = True`.
+
+**Registry server, [`reference-registry/`](reference-registry/README.md)**
+
+- The first release of the server. It answers the token standard's HTTP API for a registry that uses
+  `NftProfileReference-v01`, or a renamed copy of it. It has health checks, a listing policy with
+  private items by default, and an interface for your own item index. Its README states its limits.
+
+**TypeScript reader, [`nft-reader/`](nft-reader/README.md) 0.0.1**
+
+- The first release. It reads items from created events of the JSON Ledger API, checks that the
+  registry signed them, and says whether a wallet may offer a transfer. It has no dependencies.
+
+**Repository**
+
+- [`examples/quickstart/`](examples/quickstart/README.md), a complete script that issues, transfers
+  and burns an item.
+- The list of package ids above, and `npm run check:package-ids` to compare it with your build.
+- [`SECURITY.md`](SECURITY.md) and [`MAINTAINERS.md`](MAINTAINERS.md).
+
+### Upgrading from 0.0.2
+
+1. Vet 0.1.0 on every participant that hosts a party of the registry's contracts: the registry, its
+   operators, owners, receivers, account providers and executors.
+2. Only then use it. A transfer created by 0.1.0 has the field `item` set, and under Daml's upgrade
+   rules code that knows only 0.0.2 cannot read such a contract. The new templates and choices do
+   not exist in 0.0.2.
+
+Contracts created by 0.0.2 keep working under 0.1.0 and need no migration:
+
+- Rules, collection records, items and allocations have the same fields, and pass the same or looser
+  checks.
+- An open transfer created by 0.0.2 can still be accepted, rejected and withdrawn, and the registry
+  can expire it. Its `item` is `None`, so its view shows no item metadata. A wallet must treat the
+  missing mode as unknown.
+
+The packages pass Daml's static upgrade check against 0.0.2, with warnings about changed
+expressions: the `ensure` clause of `NftTransferInstruction` has a check of the new field. A network
+on which some participants have only 0.0.2 has not been tested.
+
+Behaviour that existing clients can notice:
+
+- `NftRules_OfferMint` exercises `NftCollection_ReserveAll` on the uniqueness record, not
+  `NftCollection_Reserve`. Its arguments and result are the same.
+- The `createdAt` of an allocation is the `requestedAt` its authorizer gave, not the ledger time.
+- The `meta` of a transfer instruction's view is no longer empty.
+- Some refusal texts are different.
+
+### Breaking for Daml code that uses the packages' functions
+
+Contracts and choices are upgrade-compatible. These functions are not. They matter only if your own
+Daml code imports them:
+
+- `Nft.Profile.Reference.isUnlocked` is now `Optional Lock -> Update Bool`. It was
+  `Time -> Optional Lock -> Bool`. Drop the time argument and bind the result with `<-`.
+- `Nft.Profile.Reference.returnToSender` takes an action that returns the event log, instead of the
+  choice's `ExtraArgs`. Pass `eventLogFromContext admin extraArgs` for the old behaviour.
+- `nftViewProblems` moved from `Nft.Profile.Reference` to `Nft.Profile.Utils`.
+- An `Adapter` written for a copy of the conformance suite from before this release does not
+  compile. `offerMint` takes an account, `transferFactory`, `allocationFactory` and
+  `settlementFactory` take the arguments of the choice, `instructionArgs` and `allocationArgs` take
+  the action, and `strict` is new. The comments on `Adapter` in
+  [`Conformance.daml`](NftProfileConformance/daml/Nft/Profile/Conformance.daml) describe each field.
+
+## 0.0.3
+
+Never deployed to a network or published publicly. The changes that 0.1.0 lists were made in it.
+
+## 0.0.2
+
+A DevNet test version. Not published.
+
+- Instrument ids use the prefix `cip-133/` and metadata keys use `cip-133/nft-*`, as the approved
+  CIP-0133 defines them. Version 0.0.1 used the placeholder `cip-tbd-nft/`.
+
+**Upgrading from 0.0.1.** An item created under 0.0.1 keeps its old id and keys, which fail the
+`ensure` clause of every later version. Once a later version is vetted, any use of such an item
+through it fails. Only a command pinned to the 0.0.1 package id, such as an archive, still works on
+it. Archive or replace such items before you upgrade.
+
+## 0.0.1
+
+A DevNet test version. Not published. The first version of the interface packages,
+`NftProfileUtils-v01` and `NftProfileReference-v01`. The interface packages have not changed since.

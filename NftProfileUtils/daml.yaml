@@ -1,0 +1,19 @@
+sdk-version: 3.4.10
+# Helpers for implementing the Canton NFT Profile (CIP-0133): the instrument id format, the
+# `cip-133/nft-*` metadata keys, conformance checks and holdings-change events. A utility package
+# (no templates, interfaces or serializable types), so every version is upgrade-compatible with
+# every other.
+name: NftProfileUtils-v01
+source: daml
+version: 0.1.0
+dependencies:
+  - daml-prim
+  - daml-stdlib
+data-dependencies:
+  - ../libs/splice/daml/dars/splice-api-token-metadata-v1-1.0.0.dar
+  - ../libs/splice/daml/dars/splice-api-token-holding-v2-1.0.0.dar
+  - ../libs/splice/daml/dars/splice-api-token-transfer-events-v2-1.0.0.dar
+  - ../libs/splice/daml/dars/splice-token-standard-utils-2.0.0.dar
+  - ../NftProfileApi/.daml/dist/fairmint-placeholder-splice-api-token-non-fungible-v1-0.0.1.dar
+build-options:
+  - --force-utility-package=yes

@@ -1,0 +1,1782 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- | Reference implementation of the Canton NFT Profile on Token Standard V2
+-- (CIP-0133). Section numbers refer to that CIP.
+--
+-- One registry (`NftRules`) issues items as CIP-0112 mint offers, and every
+-- item is one `NftHolding` of `amount = 1.0` that implements CIP-0112
+-- `Holding`, CIP-0056 `Holding` and the profile's `Nft` interface.
+--
+-- What the ledger enforces, and what it does not:
+--
+-- * Consent and custody are separate rules.
+--   - Consent: every item is issued as a mint offer that the receiving
+--     account's parties accept (`TransferInstruction_Accept`, V2 or V1), in
+--     every configuration. No choice of this package puts an item into an
+--     account whose parties did not consent to receive it (by accepting a mint
+--     offer or a transfer, acting in a one-step transfer, or allocating the
+--     receiving side of a settlement), and every transfer instruction is
+--     signed by its sender's parties.
+--   - Custody follows the item's `revocable` flag, fixed at issuance. A
+--     revocable item (`revocable = Some True`) is signed by the registry and
+--     its operators only, with the account's parties as observers. The
+--     registry and its operators acting together can therefore archive it, or
+--     create a holding like it in any account, directly on the ledger without
+--     the owner: a revocable item rests on trust in them. This package's
+--     choices give the registry only revocation and content changes.
+--     Any other item (`Some False` or `None`) is also signed by the account's
+--     parties (the owner, and the provider if any): the ledger then refuses
+--     any archive or move of it without their authority, so the registry
+--     cannot revoke, burn or move it.
+-- * Without the owner, the registry can do exactly three things to a holding
+--   through this package's choices:
+--   - revoke it, only if it was issued with `revocable = Some True`
+--     (`NftHolding_Revoke`);
+--   - replace its content while it is unlocked (`NftHolding_UpdateContent`);
+--   - unlock it to its owner once the transfer it is locked for has lapsed
+--     (`NftTransferInstruction_Expire`).
+--   Together with every operator that signs the holding now and every operator
+--   that will sign it, the registry can also replace its operators while it is
+--   unlocked (`NftHolding_ReplaceOperators`). All of them authorize each move,
+--   or sign one `NftOperatorChange` with which the registry then moves every
+--   item. Neither the registry alone nor the registry with the new operators
+--   can. Mode, uniqueness, `revocable` and `supersedes` never change.
+-- * A soulbound item cannot be transferred or allocated: the transfer factory
+--   accepts it only as a burn, and the allocation factory refuses it.
+-- * Transfers work through CIP-0112 (V2) and CIP-0056 (V1). Allocations are
+--   CIP-0112 only: a venue that knows only CIP-0056 allocations cannot settle
+--   an item of this registry.
+-- * Delivery versus payment uses CIP-0112 allocations. An allocation sends at
+--   most one item; the receiver consents with a receipt allocation. Settlement
+--   carries the item's content to the receiver through a registry-signed
+--   `NftAllocatedItem`, so it does not depend on the order in which the
+--   allocations settle. Both sides of an item leg settle in one transaction or
+--   not at all: an allocation settles only inside this registry's
+--   `SettlementFactory_SettleBatch`, which requires both sides of every leg, and
+--   `Allocation_Settle` exercised directly on one allocation is refused. Settling
+--   the receiver's side alone would copy an item its sender still holds, and
+--   settling the sender's side alone would archive an item without delivering
+--   it. Iterated settlement is not supported.
+-- * An allocation moves an item that already exists: no leg may come from the
+--   mint account. To sell a new item against payment, the registry first
+--   issues it to an account of its own and allocates it from there. A soulbound
+--   item cannot be sold this way, because it cannot be allocated.
+-- * Every holding created or archived is reported in exactly one
+--   `EventLog_HoldingsChange` (section 5).
+-- * Uniqueness belongs to the collection. Every collection is declared once in
+--   the rules, with its uniqueness, before its first item, and the
+--   declaration never changes; every item of the collection carries the
+--   declared uniqueness. An item of a collection with enforced uniqueness is
+--   issued through that collection's one `NftCollection` record, signed by the
+--   same registry and operators as the rules, and an issued token id is never
+--   issued again, even after a burn, a revocation or a failed offer.
+-- * The registry's operators sign the rules, every record and every holding.
+--   They delegate issuance to the registry through the rules, so they do not
+--   approve each item; their signature means that every holding, record and
+--   instruction was created by this code, never outside it (security
+--   consideration 1). These guarantees therefore assume at least one operator
+--   independent of the registry: with no operators, the registry alone signs
+--   the rules, every record, every revocable item, and every transfer
+--   instruction or allocation from one of its own special accounts (a mint
+--   offer among them), so it can create any of them directly. Even then it
+--   cannot create a non-revocable holding without its account's parties, or a
+--   transfer instruction or allocation from an owned account without that
+--   account's parties. Canton has no contract keys, so the ledger cannot prove
+--   that only one rules contract exists; creating a second one needs the
+--   operators' signature.
+-- * The rules and every holding need their operators' signatures, so the
+--   operators' participants must be available to confirm transactions. An
+--   operator that leaves for good freezes every item it signed. Replacing it
+--   needs its authority, and its participant confirms the move of every record
+--   and item, so it must stay active until the last one has moved.
+--   `NftOperatorChangeProposal` collects the signatures of the current and new
+--   operators one by one, and the registry then moves its contracts: the rules
+--   first, then every collection record and every item, except that a locked
+--   item cannot move until its transfer or allocation has ended. Parties that
+--   can act in one submission may instead use `NftRules_UpdateSettings`,
+--   `NftCollection_ReplaceOperators` and `NftHolding_ReplaceOperators`
+--   directly.
+-- * A pending transfer never strands its item. The lock of a pending transfer
+--   has no expiry: the item cannot be spent or changed while the instruction
+--   exists, and after `executeBefore` the instruction can no longer be
+--   accepted but its receiver can still reject it, its sender withdraw it, or
+--   the registry expire it, each of which unlocks the item. `executeBefore` has
+--   no upper limit. Revoking a locked item closes its instruction in the same
+--   transaction.
+-- * An allocation locks its item until the settlement deadline, or with no
+--   deadline until the allocation ends. After the deadline the item is free and
+--   the allocation can be ended without it. The authorizer can withdraw an
+--   allocation at any time, unless it is `committed`: a committed allocation
+--   cannot be withdrawn before its deadline, and a committed allocation with no
+--   deadline can be ended only by its executors. A wallet should warn before
+--   signing one. Revoking the item ends the allocation too.
+-- * No choice reads the current ledger time. A choice that depends on a
+--   deadline only compares the ledger time with it, so a transaction prepared
+--   and signed offline is valid for these checks until the deadline itself,
+--   not just near the time it was prepared.
+-- * A self-transfer (sender and receiver the same account) is refused: in V2
+--   it is how a wallet splits or merges holdings, which an item cannot do.
+-- * Contracts named in a choice context (`extraArgs.context`) are untrusted
+--   input: each is fetched as this package's template and checked to belong
+--   to this registry before it is used. The allocated items a settlement
+--   delivers come from the batch's `NftSettlementBatch`, never from the
+--   context directly.
+module Nft.Profile.Reference where
+
+import DA.Action ((<=<))
+import DA.Foldable (forA_, mapA_)
+import DA.List (dedupSort, group, sort, unique)
+import DA.Map qualified as Map
+import DA.Optional (isNone, isSome, optionalToList)
+import DA.Set qualified as Set
+import DA.Text qualified as T
+import DA.TextMap qualified as TextMap
+import DA.Time (isLedgerTimeGE, isLedgerTimeLT)
+
+import Splice.Api.Token.MetadataV1
+import Splice.Api.Token.HoldingV1 qualified as V1
+import Splice.Api.Token.HoldingV2 qualified as V2
+import Splice.Api.Token.TransferInstructionV1 qualified as V1
+import Splice.Api.Token.TransferInstructionV2 qualified as V2
+import Splice.Api.Token.TransferEventsV2 qualified as TransferEventsV2
+import Splice.Api.Token.AllocationV2 qualified as AllocationV2
+import Splice.Api.Token.AllocationInstructionV2 qualified as AllocationInstructionV2
+import Splice.Api.Token.NonFungible.V1
+import Splice.TokenStandard.Utils
+
+import Nft.Profile.Utils
+
+
+-- Items
+--------
+
+-- | What an item carries besides its account: identity, content and the
+-- `Nft` view. Fixed at issuance, except `meta`, which the registry may
+-- replace with `NftHolding_UpdateContent`.
+data NftItem = NftItem with
+    instrumentId : V2.InstrumentId
+      -- ^ `cip-133/id:nft/<collectionId>/<tokenId>` under the registry party.
+    meta : Metadata
+      -- ^ Content: `cip-133/nft-*` keys (section 7) and keys under other
+      -- prefixes.
+    nft : NftView
+      -- ^ Mode, uniqueness, `revocable` and `supersedes`.
+  deriving (Eq, Show)
+
+-- | The unlocked holding view of an item in an account.
+itemHoldingView : V2.Account -> NftItem -> V2.HoldingView
+itemHoldingView account item = V2.HoldingView with
+  account
+  instrumentId = item.instrumentId
+  amount = 1.0
+  lock = None
+  meta = item.meta
+
+-- | What a pending instruction's view shows of its item, so that a wallet that
+-- knows only the token-standard interfaces can show it before accepting: the
+-- item's `cip-133/nft-*` metadata, and its mode and `revocable` under this
+-- package's own keys. `revocable` is absent if the item makes no claim.
+itemInstructionMeta : NftItem -> Metadata
+itemInstructionMeta item = Metadata with
+  values = TextMap.union
+    (TextMap.filterWithKey (\key _ -> key `elem` definedNftMetaKeys) item.meta.values)
+    (TextMap.fromList $
+      [ (instructionModeKey, case item.nft.mode of
+          NftMode_Transferable -> "transferable"
+          NftMode_Soulbound -> "soulbound") ] <>
+      [ (instructionRevocableKey, if revocable then "true" else "false")
+      | Some revocable <- [item.nft.revocable] ])
+
+-- | The key of an instruction view's `meta` that holds the item's mode:
+-- `transferable` or `soulbound`. Specific to this package: CIP-0133 defines no
+-- metadata key for it.
+instructionModeKey : Text
+instructionModeKey = "nft-profile-reference/mode"
+
+-- | The key of an instruction view's `meta` that holds the item's `revocable`:
+-- `true` or `false`. Specific to this package, like `instructionModeKey`.
+instructionRevocableKey : Text
+instructionRevocableKey = "nft-profile-reference/revocable"
+
+-- | The choice-context key under which the registry's off-ledger API passes
+-- the `NftRules` contract to the transfer-instruction choices.
+rulesContextKey : Text
+rulesContextKey = "nft-profile-reference/rules"
+
+-- | The choice-context key under which the settlement factory passes each
+-- allocation it settles the batch's `NftSettlementBatch`: the proof that the
+-- allocation settles together with the other side of each of its legs, and
+-- the allocated items the batch delivers.
+settlementBatchContextKey : Text
+settlementBatchContextKey = "nft-profile-reference/settlement-batch"
+
+
+-- Registry rules
+-----------------
+
+-- | The registry: its transfer factory (CIP-0112 and CIP-0056), its event log
+-- (section 5), and its issuing choices. Signed by the registry and its
+-- operators. `NftRulesProposal` collects their signatures one by one; parties
+-- that can act in one submission may create the rules directly.
+--
+-- Declaring collections and updating the settings recreate the rules, and a
+-- choice context or prepared transaction that names the old contract then
+-- fails. Declare collections ahead of time; a client that gets a
+-- missing-contract error fetches a new context and tries again.
+template NftRules
+  with
+    admin : Party
+      -- ^ The registry party: `instrumentId.admin` of every item it issues.
+    operators : [Party]
+      -- ^ Independent co-signatories of the rules, every collection record,
+      -- every instruction and every holding. May be empty, but the module's
+      -- guarantees need at least one operator independent of the registry.
+    burnsAccepted : Bool
+      -- ^ Whether owners may burn their items (a transfer to the CIP-0112
+      -- burn account), transferable or soulbound.
+    collections : Map.Map Text (Optional NftUniqueness)
+      -- ^ Every collection the registry issues in, with the uniqueness all its
+      -- items declare. Grows with `NftRules_DeclareCollection` and
+      -- `NftRules_DeclareCollections`; an entry never changes.
+      -- Rules created directly must not list a collection with enforced
+      -- uniqueness: only a declaration, or `NftRulesProposal`, also creates its
+      -- record, and without one nothing can be issued in it.
+  where
+    signatory admin, operators
+    ensure
+      null (registryPartiesProblems admin operators)
+        && all (null . collectionIdProblems) (Map.keys collections)
+
+    interface instance V2.TransferFactory for NftRules where
+      view = V2.TransferFactoryView with
+        admin
+        meta = emptyMetadata
+      transferFactory_transferExtraObservers = transferFactoryV2_privateAsset_transferExtraObserversDefaultImpl
+      transferFactory_publicFetchImpl = publicFetchDefaultImpl this
+      transferFactory_transferImpl = transferImpl this
+
+    interface instance V1.TransferFactory for NftRules where
+      view = V1.TransferFactoryView with
+        admin
+        meta = emptyMetadata
+      transferFactory_publicFetchImpl = publicFetchDefaultImpl this
+      transferFactory_transferImpl = transferFactoryV1_transferDefaultImplUsingV2 (toInterface this)
+
+    interface instance TransferEventsV2.EventLog for NftRules where
+      view = TransferEventsV2.EventLogView with
+        admin
+        meta = emptyMetadata
+      eventLog_holdingsChangeImpl = eventLog_holdingsChangeDefaultImpl admin
+
+    interface instance AllocationInstructionV2.AllocationFactory for NftRules where
+      view = AllocationInstructionV2.AllocationFactoryView with
+        admin
+        meta = emptyMetadata
+      allocationFactory_allocateExtraObservers = allocationFactoryV2_privateAsset_allocateExtraObserversDefaultImpl
+      allocationFactory_publicFetchImpl = publicFetchDefaultImpl this
+      allocationFactory_allocateImpl = allocateImpl this
+
+    interface instance AllocationV2.SettlementFactory for NftRules where
+      view = AllocationV2.SettlementFactoryView with
+        admin
+        meta = emptyMetadata
+      settlementFactory_publicFetchImpl = publicFetchDefaultImpl this
+      settlementFactory_settleBatchExtraObservers = settlementFactoryV2_privateAsset_settleBatchExtraObserversDefaultImpl
+      settlementFactory_settleBatchImpl = settleBatchImpl this
+
+    -- | Declare a new collection and the uniqueness all its items will declare.
+    -- A collection with enforced uniqueness gets its one uniqueness record
+    -- here. Refused for a collection already declared, so a collection's
+    -- uniqueness never changes and it never has two records. Recreates the
+    -- rules: the registry's off-ledger API hands out the new contract id.
+    choice NftRules_DeclareCollection : NftRules_DeclareCollectionResult
+      with
+        collectionId : Text
+        uniqueness : Optional NftUniqueness
+      controller admin
+      do
+        result <- declareCollections this [NftCollectionDeclaration with collectionId; uniqueness]
+        pure NftRules_DeclareCollectionResult with
+          rulesCid = result.rulesCid
+          collectionCid = TextMap.lookup collectionId result.collectionCids
+
+    -- | Declare several new collections at once, recreating the rules only
+    -- once. Each is declared as by `NftRules_DeclareCollection`; one refused
+    -- declaration refuses the batch.
+    choice NftRules_DeclareCollections : NftRules_DeclareCollectionsResult
+      with
+        declarations : [NftCollectionDeclaration]
+      controller admin
+      do declareCollections this declarations
+
+    -- | Replace the operators and the burn policy; pass the current value of a
+    -- setting to keep it. The declared collections do not change. The registry,
+    -- every current operator and every new operator authorize it, so the
+    -- registry cannot drop an independent operator, and nobody becomes an
+    -- operator without agreeing. A registry that has operators cannot drop to
+    -- none.
+    --
+    -- New operators apply to what the registry creates from now on. Existing
+    -- items and collection records keep the operators that signed them: until
+    -- `NftCollection_ReplaceOperators` has moved an enforced collection's
+    -- record, minting in that collection is refused, and until
+    -- `NftHolding_ReplaceOperators` has moved an item, transferring, burning and
+    -- allocating it is refused. A transfer or mint offer opened before the
+    -- change can still be accepted, and its item is moved afterwards. An
+    -- allocation made before the change no longer settles: it is withdrawn or
+    -- cancelled, and made again.
+    choice NftRules_UpdateSettings : ContractId NftRules
+      with
+        newOperators : [Party]
+        newBurnsAccepted : Bool
+      controller admin :: operators <> newOperators
+      do
+        requireNoProblems "NftRules_UpdateSettings"
+          (operatorChangeProblems admin operators newOperators)
+        create this with
+          operators = newOperators
+          burnsAccepted = newBurnsAccepted
+
+    -- | Offer an item to an account as a CIP-0112 mint offer: a transfer
+    -- instruction from the mint account that the receiver accepts with
+    -- `TransferInstruction_Accept` (section 6). The item's collection must be
+    -- declared, and the item must declare the collection's uniqueness. An item
+    -- of a collection with enforced uniqueness reserves its token id in the
+    -- collection's record now, so the offer fails if the id was ever issued,
+    -- and the id stays used even if the offer is rejected, withdrawn or lapses.
+    --
+    -- The item's id and content reach everyone the item is shared with, and
+    -- the id is public if the registry lists it. The registry must keep
+    -- personal data and holder or account identifiers out of the id (section 3,
+    -- "Identifier privacy"). This choice refuses only an id that contains the
+    -- full party id of the receiving account's owner or provider
+    -- (`instrumentIdPrivacyProblems`).
+    nonconsuming choice NftRules_OfferMint : ContractId V2.TransferInstruction
+      with
+        receiver : V2.Account
+        item : NftItem
+        collectionCid : Optional (ContractId NftCollection)
+        requestedAt : Time
+        executeBefore : Time
+        reason : Text
+          -- ^ Reported as `splice.lfdecentralizedtrust.org/reason`; may be empty.
+      controller admin
+      do
+        let collectionId = optional "" fst (parseNftInstrumentIdText item.instrumentId.id)
+        result <- offerMints this [NftMintOffer with receiver; item]
+          (TextMap.fromList [ (collectionId, cid) | Some cid <- [collectionCid] ])
+          requestedAt executeBefore reason
+        case result.instructionCids of
+          [instructionCid] -> pure instructionCid
+          _ -> abort "NftRules_OfferMint: expected one instruction"
+
+    -- | Offer several items at once, each as by `NftRules_OfferMint`. Each
+    -- enforced collection's record is updated once for the whole batch, so
+    -- several of its items can be offered in one transaction. An instrument id
+    -- that appears twice in the batch is refused, whatever its collection's
+    -- uniqueness; one refused offer refuses the batch.
+    nonconsuming choice NftRules_OfferMints : NftRules_OfferMintsResult
+      with
+        offers : [NftMintOffer]
+        collectionCids : TextMap.TextMap (ContractId NftCollection)
+          -- ^ By collection id, the current record of each collection with
+          -- enforced uniqueness that the batch issues in, and no other.
+          -- The result's `collectionCids` has the same form.
+        requestedAt : Time
+        executeBefore : Time
+        reason : Text
+          -- ^ Reported for every item as
+          -- `splice.lfdecentralizedtrust.org/reason`; may be empty.
+      controller admin
+      do offerMints this offers collectionCids requestedAt executeBefore reason
+
+
+data NftRules_DeclareCollectionResult = NftRules_DeclareCollectionResult with
+    rulesCid : ContractId NftRules
+    collectionCid : Optional (ContractId NftCollection)
+      -- ^ The uniqueness record, for a collection with enforced uniqueness.
+  deriving (Eq, Show)
+
+-- | One new collection of `NftRules_DeclareCollections`.
+data NftCollectionDeclaration = NftCollectionDeclaration with
+    collectionId : Text
+    uniqueness : Optional NftUniqueness
+  deriving (Eq, Show)
+
+data NftRules_DeclareCollectionsResult = NftRules_DeclareCollectionsResult with
+    rulesCid : ContractId NftRules
+    collectionCids : TextMap.TextMap (ContractId NftCollection)
+      -- ^ By collection id, the uniqueness record of each declared collection
+      -- with enforced uniqueness.
+  deriving (Eq, Show)
+
+-- | One item of `NftRules_OfferMints`, and the account it is offered to.
+data NftMintOffer = NftMintOffer with
+    receiver : V2.Account
+    item : NftItem
+  deriving (Eq, Show)
+
+data NftRules_OfferMintsResult = NftRules_OfferMintsResult with
+    instructionCids : [ContractId V2.TransferInstruction]
+      -- ^ The mint offers, in the order of `offers`.
+    collectionCids : TextMap.TextMap (ContractId NftCollection)
+      -- ^ By collection id, the new record of each enforced collection of the
+      -- batch. The next batch names these.
+  deriving (Eq, Show)
+
+-- | Declare collections in rules the caller has archived.
+declareCollections : NftRules -> [NftCollectionDeclaration] -> Update NftRules_DeclareCollectionsResult
+declareCollections rules declarations = do
+  let collectionIds = map (.collectionId) declarations
+  require "declarations: must be non-empty" (not (null declarations))
+  requireNoProblems "collection declaration" $
+    concatMap collectionIdProblems collectionIds <>
+    [ "collectionId: " <> collectionId <> " is already declared"
+    | collectionId <- collectionIds, Map.member collectionId rules.collections ] <>
+    [ "collectionId: " <> collectionId <> " is declared twice"
+    | collectionId <- repeated collectionIds ]
+  collectionCids <- createCollectionRecords rules.admin rules.operators
+    [ (d.collectionId, d.uniqueness) | d <- declarations ]
+  rulesCid <- create rules with
+    collections = foldl (\declared d -> Map.insert d.collectionId d.uniqueness declared) rules.collections declarations
+  pure NftRules_DeclareCollectionsResult with rulesCid; collectionCids
+
+-- | Create the empty uniqueness record of each collection with enforced
+-- uniqueness.
+createCollectionRecords
+  : Party -> [Party] -> [(Text, Optional NftUniqueness)]
+  -> Update (TextMap.TextMap (ContractId NftCollection))
+createCollectionRecords admin operators collections =
+  TextMap.fromList <$>
+    forA [ collectionId | (collectionId, Some NftUniqueness_Enforced) <- collections ] \collectionId -> do
+      collectionCid <- create NftCollection with
+        admin
+        operators
+        collectionId
+        issuedTokenIds = Set.empty
+      pure (collectionId, collectionCid)
+
+-- | Check and create the mint offers of `NftRules_OfferMint` and
+-- `NftRules_OfferMints`.
+offerMints
+  : NftRules -> [NftMintOffer] -> TextMap.TextMap (ContractId NftCollection) -> Time -> Time -> Text
+  -> Update NftRules_OfferMintsResult
+offerMints rules offers suppliedCids requestedAt executeBefore reason = do
+  let admin = rules.admin
+      operators = rules.operators
+  require "offers: must be non-empty" (not (null offers))
+  forA_ offers \offer ->
+    requireNoProblems ("mint offer of " <> offer.item.instrumentId.id) $
+      [ "receiver: must be a regular account" | not (isRegularAccount offer.receiver) ] <>
+      itemProblems admin offer.item offer.receiver <>
+      instrumentIdPrivacyProblems offer.receiver offer.item.instrumentId.id
+  requireNoProblems "offers"
+    [ instrumentId <> " is offered twice"
+    | instrumentId <- repeated (map (.item.instrumentId.id) offers) ]
+  require "requestedAt: must not be in the future" =<< isLedgerTimeGE requestedAt
+  require "executeBefore: must be in the future" =<< isLedgerTimeLT executeBefore
+  enforced <- forA offers \offer -> do
+    let collectionId = optional "" fst (parseNftInstrumentIdText offer.item.instrumentId.id)
+    declared <- optional
+      (abort ("collection: " <> collectionId <> " is not declared; declare it with NftRules_DeclareCollection"))
+      pure
+      (Map.lookup collectionId rules.collections)
+    require "uniqueness: the item must declare its collection's uniqueness" (offer.item.nft.uniqueness == declared)
+    pure [ (collectionId, [offer.item.instrumentId]) | declared == Some NftUniqueness_Enforced ]
+  let reservations = TextMap.fromListWithR (<>) (concat enforced)
+  require "collectionCid: only an item with enforced uniqueness uses a collection record"
+    (all (\(collectionId, _) -> TextMap.member collectionId reservations) (TextMap.toList suppliedCids))
+  collectionCids <- forA (TextMap.toList reservations) \(collectionId, instrumentIds) -> do
+    cid <- optional
+      (abort "collectionCid: an item with enforced uniqueness is issued through its collection record")
+      pure
+      (TextMap.lookup collectionId suppliedCids)
+    -- The record must be this registry's: one the registry created alone, or
+    -- one of another rules contract, would not hold the ids issued so far.
+    record <- fetch cid
+    require "collectionCid: is not this registry's record of the collection"
+      ( record.admin == admin
+          && sort record.operators == sort operators
+          && record.collectionId == collectionId )
+    newCid <- exercise cid NftCollection_ReserveAll with instrumentIds
+    pure (collectionId, newCid)
+  instructionCids <- forA offers \offer ->
+    toInterfaceContractId <$> create NftTransferInstruction with
+      admin
+      operators
+      transfer = V2.Transfer with
+        sender = mintAccount
+        receiver = offer.receiver
+        amount = 1.0
+        instrumentId = offer.item.instrumentId
+        requestedAt
+        executeBefore
+        inputHoldingCids = []
+        meta = reasonToMeta reason emptyMetadata
+      mintItem = Some offer.item
+      item = None
+  pure NftRules_OfferMintsResult with
+    instructionCids
+    collectionCids = TextMap.fromList collectionCids
+
+
+-- Setting up a registry
+------------------------
+
+-- | A proposed registry: collects the operators' signatures one by one, so
+-- independent operators need no joint submission. The proposal fixes everything
+-- the rules will contain, and the last approval creates them. Nobody can change
+-- a proposal; to propose something else, the registry withdraws it and
+-- creates a new one.
+--
+-- The ledger cannot tell an operator whether the registry already has rules.
+-- A second `NftRules` contract has its own uniqueness records, so with it a
+-- token id could be issued twice. The rules are created at the last approval,
+-- not at an operator's own, and an approval counts until its proposal ends. So
+-- before approving, an operator checks two things:
+--
+-- * that this will be the registry's first `NftRules` contract. The operator
+--   sees on the ledger only rules that it signs itself, and asks the registry
+--   about any others;
+-- * that no other open `NftRulesProposal` of this registry has the operator's
+--   approval. If one does, the operator first ends it with
+--   `NftRulesProposal_Reject`.
+--
+-- Change the operators of an existing registry with
+-- `NftOperatorChangeProposal` or `NftRules_UpdateSettings`.
+template NftRulesProposal
+  with
+    admin : Party
+    operators : [Party]
+      -- ^ At least one. A registry with no operators creates `NftRules`
+      -- directly.
+    burnsAccepted : Bool
+    collections : Map.Map Text (Optional NftUniqueness)
+    approved : [Party]
+      -- ^ The operators that have approved, each a signatory. The registry
+      -- creates the proposal with none.
+  where
+    signatory admin, approved
+    observer operators
+    ensure
+      not (null operators)
+        && null (registryPartiesProblems admin operators)
+        && all (null . collectionIdProblems) (Map.keys collections)
+        && awaitsApproval operators approved
+
+    -- | Approve as one of the operators. The last approval creates the rules,
+    -- and the uniqueness record of each collection with enforced uniqueness.
+    choice NftRulesProposal_Approve : NftRulesProposal_ApproveResult
+      with
+        operator : Party
+      controller operator
+      do
+        require "operator: is not one of the proposed operators" (operator `elem` operators)
+        require "operator: has already approved" (operator `notElem` approved)
+        let nowApproved = approved <> [operator]
+        if awaitsApproval operators nowApproved
+          then do
+            proposalCid <- create this with approved = nowApproved
+            pure NftRulesProposal_ApproveResult with
+              proposalCid = Some proposalCid
+              rulesCid = None
+              collectionCids = TextMap.empty
+          else do
+            collectionCids <- createCollectionRecords admin operators (Map.toList collections)
+            rulesCid <- create NftRules with admin; operators; burnsAccepted; collections
+            pure NftRulesProposal_ApproveResult with
+              proposalCid = None
+              rulesCid = Some rulesCid
+              collectionCids
+
+    -- | End the proposal as one of the operators, also after approving it.
+    choice NftRulesProposal_Reject : ()
+      with
+        operator : Party
+      controller operator
+      do require "operator: is not one of the proposed operators" (operator `elem` operators)
+
+    -- | End the proposal as the registry.
+    choice NftRulesProposal_Withdraw : ()
+      controller admin
+      do pure ()
+
+data NftRulesProposal_ApproveResult = NftRulesProposal_ApproveResult with
+    proposalCid : Optional (ContractId NftRulesProposal)
+      -- ^ The proposal for the remaining operators, if any have yet to approve.
+    rulesCid : Optional (ContractId NftRules)
+      -- ^ The registry's rules, after the last approval.
+    collectionCids : TextMap.TextMap (ContractId NftCollection)
+      -- ^ After the last approval, by collection id, the uniqueness record of
+      -- each collection with enforced uniqueness.
+  deriving (Eq, Show)
+
+
+-- Replacing the operators
+--------------------------
+
+-- | A proposed change of a registry's operators: collects the signatures of
+-- the current and the new operators one by one, so independent parties need no
+-- joint submission. The last approval creates the `NftOperatorChange`. Nobody
+-- can change a proposal; to propose something else, the registry withdraws it
+-- and creates a new one. Approving is a party's signature on that
+-- `NftOperatorChange`, whose comment says what each party vouches for.
+--
+-- Not for a registry that has no operators: nobody independent vouched for the
+-- contracts it signed alone. It adds its first operators with
+-- `NftRules_UpdateSettings`, `NftCollection_ReplaceOperators` and
+-- `NftHolding_ReplaceOperators`, where they see and authorize each contract.
+template NftOperatorChangeProposal
+  with
+    admin : Party
+    oldOperators : [Party]
+      -- ^ All operators that sign the registry's contracts now. At least one.
+    newOperators : [Party]
+      -- ^ All operators that will sign them, including any that stay. At least
+      -- one.
+    approved : [Party]
+      -- ^ The old and new operators that have approved, each a signatory. The
+      -- registry creates the proposal with none.
+  where
+    signatory admin, approved
+    observer oldOperators, newOperators
+    ensure
+      null (operatorReplacementProblems admin oldOperators newOperators)
+        && awaitsApproval (changingOperators oldOperators newOperators) approved
+
+    -- | Approve as one of the old or new operators; a party that is both
+    -- approves once. The last approval creates the change.
+    choice NftOperatorChangeProposal_Approve : NftOperatorChangeProposal_ApproveResult
+      with
+        party : Party
+      controller party
+      do
+        let required = changingOperators oldOperators newOperators
+            nowApproved = approved <> [party]
+        require "party: is not one of the old or new operators" (party `elem` required)
+        require "party: has already approved" (party `notElem` approved)
+        if awaitsApproval required nowApproved
+          then do
+            proposalCid <- create this with approved = nowApproved
+            pure NftOperatorChangeProposal_ApproveResult with
+              proposalCid = Some proposalCid
+              changeCid = None
+          else do
+            changeCid <- create NftOperatorChange with
+              admin; oldOperators; newOperators; rulesApplied = False
+            pure NftOperatorChangeProposal_ApproveResult with
+              proposalCid = None
+              changeCid = Some changeCid
+
+    -- | End the proposal as one of the old or new operators, also after
+    -- approving it.
+    choice NftOperatorChangeProposal_Reject : ()
+      with
+        party : Party
+      controller party
+      do
+        require "party: is not one of the old or new operators"
+          (party `elem` changingOperators oldOperators newOperators)
+
+    -- | End the proposal as the registry.
+    choice NftOperatorChangeProposal_Withdraw : ()
+      controller admin
+      do pure ()
+
+data NftOperatorChangeProposal_ApproveResult = NftOperatorChangeProposal_ApproveResult with
+    proposalCid : Optional (ContractId NftOperatorChangeProposal)
+      -- ^ The proposal for the remaining parties, if any have yet to approve.
+    changeCid : Optional (ContractId NftOperatorChange)
+      -- ^ The agreed change, after the last approval.
+  deriving (Eq, Show)
+
+-- | An agreed change of a registry's operators. It lets the registry move its
+-- rules, collection records and items from the old operators to the new ones,
+-- without asking them again for each contract.
+--
+-- What the registry can do with it: exercise `NftRules_UpdateSettings` with the
+-- burn policy unchanged, once, and `NftCollection_ReplaceOperators` and
+-- `NftHolding_ReplaceOperators` any number of times. Each applies only to a
+-- contract of this registry signed by exactly the old operators, and changes
+-- nothing but the operators. Records and items move only while the rules named
+-- have exactly the new operators.
+--
+-- What each party vouches for by signing (security consideration 1):
+--
+-- * The registry: that the change is the one it wants.
+-- * An old operator: that the new operators take its place, and, as with every
+--   signature it gave, that each contract carrying it was created by this code.
+--   If it leaves, it gives up its say over the registry.
+-- * A new operator: that every contract the old operators sign together with
+--   the registry is genuine. It does not see those contracts first. The old
+--   operators' signatures are its only evidence, so it signs only if it trusts
+--   at least one of them to be independent of the registry. An old operator
+--   that works for the registry could have signed items or records this code
+--   never made, and the new operator's signature would then cover them too.
+--
+-- The change stays in force until it is cancelled. Until then it also covers
+-- contracts the old operators sign later. Any party to it should cancel it once
+-- nothing signed by the old operators is left, or if it is no longer wanted.
+-- That includes every open mint offer and transfer: one opened before the change
+-- can still be accepted, and the item then carries the old operators and must
+-- be moved in turn. So before the change is cancelled or an old operator
+-- leaves, the registry withdraws its open mint offers, or waits for them to
+-- end, and moves the items accepted in the meantime. The new operators are
+-- stakeholders of every moved contract, so they see each move.
+--
+-- A locked item cannot move, and the registry cannot always unlock it. A
+-- pending transfer ends when its receiver or sender ends it, or by
+-- `NftTransferInstruction_Expire` after its `executeBefore`; an allocation's
+-- lock ends when its authorizer or its executors end the allocation, or at the
+-- settlement deadline, if there is one. The registry itself can end a lock
+-- earlier only by revoking a revocable item. An owner can therefore keep its own
+-- item from ever moving. The registry plans to stop at some point: an item left
+-- behind stays signed by the old operators and cannot be transferred or
+-- allocated with the new rules. Once it is unlocked, a new change can move it.
+--
+-- Finish one change before starting the next: once the rules have other
+-- operators than `newOperators`, this change moves no record or item, and those
+-- left behind need a change of their own.
+template NftOperatorChange
+  with
+    admin : Party
+    oldOperators : [Party]
+    newOperators : [Party]
+    rulesApplied : Bool
+      -- ^ Whether this change has replaced the operators of the rules. It does
+      -- so once: otherwise the registry could, after a later change back to the
+      -- old operators, repeat this one without asking anybody.
+  where
+    signatory admin, oldOperators, newOperators
+    ensure null (operatorReplacementProblems admin oldOperators newOperators)
+
+    -- | Replace the operators of the rules, keeping the burn policy and the
+    -- collections. First step, possible once: it returns the change to use for
+    -- the records and items.
+    choice NftOperatorChange_ApplyToRules : NftOperatorChange_ApplyToRulesResult
+      with
+        rulesCid : ContractId NftRules
+      controller admin
+      do
+        require "rulesCid: this change has already been applied to the rules" (not rulesApplied)
+        rules <- fetch rulesCid
+        requireOldOperators this "rulesCid" rules.admin rules.operators
+        newRulesCid <- exercise rulesCid NftRules_UpdateSettings with
+          newOperators
+          newBurnsAccepted = rules.burnsAccepted
+        changeCid <- create this with rulesApplied = True
+        pure NftOperatorChange_ApplyToRulesResult with
+          changeCid
+          rulesCid = newRulesCid
+
+    -- | Move uniqueness records, each as by `NftCollection_ReplaceOperators`.
+    -- The call is one transaction: one refused record refuses them all. Returns
+    -- the new records in the order given.
+    nonconsuming choice NftOperatorChange_ApplyToCollections : [ContractId NftCollection]
+      with
+        collectionCids : [ContractId NftCollection]
+        rulesCid : ContractId NftRules
+          -- ^ The rules with the new operators.
+      controller admin
+      do
+        require "collectionCids: must be non-empty" (not (null collectionCids))
+        forA collectionCids \collectionCid -> do
+          collection <- fetch collectionCid
+          requireOldOperators this "collectionCids" collection.admin collection.operators
+          exercise collectionCid NftCollection_ReplaceOperators with newOperators; rulesCid
+
+    -- | Move items, each as by `NftHolding_ReplaceOperators`. The call is one
+    -- transaction: one locked or otherwise refused item refuses them all, and
+    -- the participants of the registry, of all operators and of the items'
+    -- account parties take part in it. Move a large registry in many calls of
+    -- moderate size, and leave out locked items until their transfer or
+    -- allocation has ended, which is not always in the registry's hands (see
+    -- the comment of this template). Returns the new holdings in the order
+    -- given.
+    nonconsuming choice NftOperatorChange_ApplyToHoldings : [ContractId NftHolding]
+      with
+        holdingCids : [ContractId NftHolding]
+        rulesCid : ContractId NftRules
+          -- ^ The rules with the new operators.
+      controller admin
+      do
+        require "holdingCids: must be non-empty" (not (null holdingCids))
+        forA holdingCids \holdingCid -> do
+          item <- fetch holdingCid
+          requireOldOperators this "holdingCids" item.admin item.operators
+          exercise holdingCid NftHolding_ReplaceOperators with newOperators; rulesCid
+
+    -- | End the change, as any one of its signatories. What has moved stays
+    -- moved; what has not needs a new change.
+    choice NftOperatorChange_Cancel : ()
+      with
+        party : Party
+      controller party
+      do
+        require "party: does not sign this change"
+          (party `elem` (admin :: changingOperators oldOperators newOperators))
+
+data NftOperatorChange_ApplyToRulesResult = NftOperatorChange_ApplyToRulesResult with
+    changeCid : ContractId NftOperatorChange
+      -- ^ The change, for the collection records and items.
+    rulesCid : ContractId NftRules
+      -- ^ The rules with the new operators.
+  deriving (Eq, Show)
+
+-- | Check that a contract is one the change is about: this registry's, signed
+-- by exactly the old operators. The authority to replace the operators does not
+-- imply this. Without the check, the registry could name a contract that it
+-- signed alone, or with only some of the old operators, and obtain the new
+-- operators' signatures on it.
+requireOldOperators : NftOperatorChange -> Text -> Party -> [Party] -> Update ()
+requireOldOperators change label admin operators = do
+  require (label <> ": belongs to another registry") (admin == change.admin)
+  require (label <> ": is not signed by exactly the old operators")
+    (sort operators == sort change.oldOperators)
+
+
+-- Uniqueness
+-------------
+
+-- | The uniqueness record of one collection with enforced uniqueness: every
+-- token id it has issued. An id stays recorded after its item is burned or
+-- revoked, or its offer fails, so it is never issued again. Whatever a
+-- collection's uniqueness (enforced, policy or no claim), the CIP forbids
+-- issuing an id again after its item is burned or revoked (section 3,
+-- "Uniqueness"); this record makes the rules refuse it under enforced
+-- uniqueness, and otherwise it rests on the registry. A replacement is a new
+-- item with a new id that may name the old one in `supersedes`. The record grows
+-- with the collection and serializes its issuance (security consideration 2);
+-- `NftRules_OfferMints` issues several items with one update, and a large drop
+-- can be split over several collections. Created with the collection's
+-- declaration; the rules issue only through a record signed by their own
+-- registry and operators.
+template NftCollection
+  with
+    admin : Party
+    operators : [Party]
+    collectionId : Text
+    issuedTokenIds : Set.Set Text
+  where
+    signatory admin, operators
+    ensure null (registryPartiesProblems admin operators <> collectionIdProblems collectionId)
+
+    choice NftCollection_Reserve : ContractId NftCollection
+      with
+        instrumentId : V2.InstrumentId
+      controller admin
+      do
+        reserveTokenIds this [instrumentId]
+
+    -- | Record several token ids with one update of the record.
+    choice NftCollection_ReserveAll : ContractId NftCollection
+      with
+        instrumentIds : [V2.InstrumentId]
+      controller admin
+      do reserveTokenIds this instrumentIds
+
+    -- | Move the record to the operators of the registry's rules, after
+    -- `NftRules_UpdateSettings` replaced them. The new record holds every id
+    -- issued so far and the old one is archived, so an id is still never issued
+    -- twice. The registry, every operator that signs the record and every new
+    -- operator authorize it; the new operators vouch for the record from now
+    -- on, so each checks that it is the collection's record.
+    choice NftCollection_ReplaceOperators : ContractId NftCollection
+      with
+        newOperators : [Party]
+          -- ^ Exactly the operators of the rules.
+        rulesCid : ContractId NftRules
+      controller admin :: operators <> newOperators
+      do
+        rules <- fetchRulesOfNewOperators admin operators newOperators rulesCid
+        require "rules: do not declare the collection with enforced uniqueness"
+          (Map.lookup collectionId rules.collections == Some (Some NftUniqueness_Enforced))
+        create this with operators = rules.operators
+
+-- | Create a record's successor with more ids, for a caller that archives the
+-- record.
+reserveTokenIds : NftCollection -> [V2.InstrumentId] -> Update (ContractId NftCollection)
+reserveTokenIds collection instrumentIds = do
+  require "instrumentIds: must be non-empty" (not (null instrumentIds))
+  tokenIds <- forA instrumentIds \instrumentId -> do
+    require "instrumentId.admin: must be the registry" (instrumentId.admin == collection.admin)
+    (itemCollectionId, tokenId) <- optional
+      (abort "instrumentId.id: is not a conforming NFT instrument id")
+      pure
+      (parseNftInstrumentIdText instrumentId.id)
+    require "instrumentId: belongs to another collection" (itemCollectionId == collection.collectionId)
+    require ("tokenId: " <> tokenId <> " was already issued in this collection")
+      (not (Set.member tokenId collection.issuedTokenIds))
+    pure tokenId
+  requireNoProblems "instrumentIds" [ tokenId <> " is reserved twice" | tokenId <- repeated tokenIds ]
+  create collection with issuedTokenIds = Set.union (Set.fromList tokenIds) collection.issuedTokenIds
+
+
+-- Holdings
+-----------
+
+-- | One item in one account: a CIP-0112 and CIP-0056 holding of `1.0` that
+-- implements `Nft`. Signed by the registry and its operators, and, unless the
+-- item is revocable, by the account's parties (`holdingCustodians`).
+template NftHolding
+  with
+    admin : Party
+    operators : [Party]
+    holding : V2.HoldingView
+    nft : NftView
+  where
+    signatory holdingCustodians admin operators holding.account nft
+    observer accountParties admin holding.account
+    ensure null (holdingProblems admin operators holding nft)
+
+    interface instance V2.Holding for NftHolding where
+      view = holding
+
+    interface instance V1.Holding for NftHolding where
+      view = downcast holding
+
+    interface instance Nft for NftHolding where
+      view = nft
+
+    -- | Burn the item without the owner, which the registry may do only if it
+    -- issued the item with `revocable = Some True` (section 6); such an item
+    -- is in the registry's custody, so its signatories authorize the archive.
+    -- An item locked for a pending transfer or allocation is revoked together
+    -- with that transfer's instruction or that allocation, so neither is left
+    -- without its item: the instruction or allocation is closed by its own
+    -- registry-controlled choice, which carries its other signatories'
+    -- authority.
+    nonconsuming choice NftHolding_Revoke : ()
+      with
+        rulesCid : ContractId NftRules
+        reason : Text
+          -- ^ Required. Reported as `splice.lfdecentralizedtrust.org/reason`.
+        pending : Optional NftPending
+          -- ^ Required while the item is locked: the transfer or allocation it
+          -- is locked for, ended with the item. Optional once an allocation's
+          -- lock has expired.
+      controller admin
+      do
+        case pending of
+          None -> do
+            require "pending: the item is locked; name the transfer or allocation it is locked for"
+              =<< isUnlocked holding.lock
+            revokeItem self this rulesCid reason
+          Some (NftPending_Transfer instructionCid) ->
+            exercise instructionCid NftTransferInstruction_RevokeLockedItem with
+              holdingCid = self; rulesCid; reason
+          Some (NftPending_Allocation allocationCid) ->
+            exercise allocationCid NftAllocation_RevokeLockedItem with
+              holdingCid = self; rulesCid; reason
+
+    -- | Replace the item's content (section 7). The new holding keeps the
+    -- instrument id, account and `Nft` view. A locked holding cannot change:
+    -- a pending transfer's lock never expires, and an allocation's lock
+    -- expires at the settlement deadline, after which it is dropped here.
+    choice NftHolding_UpdateContent : ContractId NftHolding
+      with
+        rulesCid : ContractId NftRules
+        newMeta : Metadata
+        reason : Text
+          -- ^ Required. Reported as `splice.lfdecentralizedtrust.org/reason`.
+      controller admin
+      do
+        unlocked <- isUnlocked holding.lock
+        let current = if unlocked then holding with lock = None else holding
+            updated = this with holding = current with meta = newMeta
+        requireNoProblems "NftHolding_UpdateContent"
+          (contentChangeProblems (current, nft) (updated.holding, updated.nft))
+        require "reason: must be non-empty" (not (T.isEmpty reason))
+        eventLogCid <- registryEventLog admin rulesCid
+        newCid <- create updated
+        logNftContentChange eventLogCid admin holding.account
+          (toInterfaceContractId self) (toInterfaceContractId newCid) reason
+        pure newCid
+
+    -- | Move the item to the operators of the registry's rules, after
+    -- `NftRules_UpdateSettings` replaced them. Everything but the operators is
+    -- kept, and the change is reported as a change within the account, with no
+    -- transfer. The registry, every operator that signs the holding and every
+    -- new operator authorize it; the owner does not, since the item, its
+    -- account and its custody stay the same. Refused while the item is locked:
+    -- end the transfer or allocation first. A lock whose deadline has passed is
+    -- dropped.
+    choice NftHolding_ReplaceOperators : ContractId NftHolding
+      with
+        newOperators : [Party]
+          -- ^ Exactly the operators of the rules.
+        rulesCid : ContractId NftRules
+      controller admin :: operators <> newOperators
+      do
+        rules <- fetchRulesOfNewOperators admin operators newOperators rulesCid
+        require "lock: the operators of a locked holding cannot change" =<< isUnlocked holding.lock
+        newCid <- create this with
+          operators = rules.operators
+          holding = holding with lock = None
+        logMergeSplit (toInterfaceContractId rulesCid) admin holding.account
+          [toInterfaceContractId self] "operators replaced" [toInterfaceContractId newCid]
+        pure newCid
+
+
+-- | What an item may be locked for, named when the registry revokes it.
+data NftPending
+  = NftPending_Transfer (ContractId NftTransferInstruction)
+  | NftPending_Allocation (ContractId NftAllocation)
+  deriving (Eq, Show)
+
+
+-- Transfer instructions
+------------------------
+
+-- | A pending transfer of an item, or a mint offer. A transfer holds the
+-- sender's item locked until the receiver accepts or rejects, the sender
+-- withdraws, or the registry expires it after its deadline.
+template NftTransferInstruction
+  with
+    admin : Party
+    operators : [Party]
+    transfer : V2.Transfer
+      -- ^ For a transfer, `inputHoldingCids` names the locked holding.
+    mintItem : Optional NftItem
+      -- ^ For a mint offer, the item to issue; `None` for a transfer.
+    item : Optional NftItem
+      -- ^ For a transfer, the item the locked holding carries, so that the
+      -- receiver, who does not see that holding, can read what it is offered.
+      -- `None` for a mint offer, and for a transfer created by a version of
+      -- this package before 0.1.0.
+  where
+    signatory admin, operators, accountParties admin transfer.sender
+    observer accountParties admin transfer.receiver
+    ensure
+      isValidTransferV2 transfer
+        && transfer.amount == 1.0
+        && transfer.instrumentId.admin == admin
+        && isRegularAccount transfer.receiver
+        && case mintItem of
+             Some minted ->
+               transfer.sender == mintAccount
+                 && null transfer.inputHoldingCids
+                 && minted.instrumentId == transfer.instrumentId
+                 && isNone item
+             None ->
+               isRegularAccount transfer.sender
+                 && length transfer.inputHoldingCids == 1
+                 && transfer.sender /= transfer.receiver
+                 && optional True (\moved -> moved.instrumentId == transfer.instrumentId) item
+
+    interface instance V2.TransferInstruction for NftTransferInstruction where
+      view = instructionView this
+      transferInstruction_acceptExtraObservers _ = []
+      transferInstruction_rejectExtraObservers _ = []
+      transferInstruction_withdrawExtraObservers _ = []
+      transferInstruction_acceptImpl = acceptImpl CalledFromV2 this
+      transferInstruction_rejectImpl = rejectImpl CalledFromV2 this
+      transferInstruction_withdrawImpl = withdrawImpl CalledFromV2 this
+
+    interface instance V1.TransferInstruction for NftTransferInstruction where
+      view = downcast (instructionView this)
+      transferInstruction_acceptImpl =
+        transferInstructionV1_acceptDefaultImplUsingV2 (toInterface this) (acceptImpl CalledFromV1 this)
+      transferInstruction_rejectImpl =
+        transferInstructionV1_rejectDefaultImplUsingV2 (toInterface this) (rejectImpl CalledFromV1 this)
+      transferInstruction_withdrawImpl =
+        transferInstructionV1_withdrawDefaultImplUsingV2 (toInterface this) (withdrawImpl CalledFromV1 this)
+      transferInstruction_updateImpl = transferInstructionV1_updateDefaultImplUsingV2
+
+    -- | Revoke the revocable item this transfer has locked, closing the
+    -- transfer with it. Called through `NftHolding_Revoke`; refused for a mint
+    -- offer, for another holding, and for an item that is not revocable.
+    choice NftTransferInstruction_RevokeLockedItem : ()
+      with
+        holdingCid : ContractId NftHolding
+        rulesCid : ContractId NftRules
+        reason : Text
+      controller admin
+      do
+        require "pending: a mint offer locks no item" (isNone mintItem)
+        require "pending: the instruction does not transfer this item"
+          (transfer.inputHoldingCids == [toInterfaceContractId holdingCid])
+        locked <- fetch holdingCid
+        revokeItem holdingCid locked rulesCid reason
+
+    -- | Close a transfer or a mint offer that has lapsed, as the registry: from
+    -- `executeBefore` on it can no longer be accepted. The item of a transfer
+    -- is unlocked in its sender's account; a mint offer issues nothing. It gives
+    -- the registry no say in where the item goes, and an idle receiver and
+    -- sender cannot keep an item locked for good.
+    choice NftTransferInstruction_Expire : V2.TransferInstructionResult
+      with
+        rulesCid : ContractId NftRules
+          -- ^ The registry's rules, as the event log.
+      controller admin
+      do
+        require "transfer.executeBefore: the transfer has not expired" =<< isLedgerTimeGE transfer.executeBefore
+        returnToSender this (registryEventLog admin rulesCid) "transfer expired"
+
+
+-- Transfer factory
+-------------------
+
+-- | `TransferFactory_Transfer`. Moves exactly one item, whole: one input
+-- holding and `amount = 1.0`. A transfer to the burn account burns the item if
+-- the registry accepts burns. A transfer to a regular account requires a
+-- transferable item; it completes at once if the actors include the
+-- receiver's parties, and otherwise locks the item and returns a pending
+-- `NftTransferInstruction`.
+transferImpl
+  : NftRules -> ContractId V2.TransferFactory -> V2.TransferFactory_Transfer
+  -> Update V2.TransferInstructionResult
+transferImpl rules self arg = do
+  let admin = rules.admin
+      t = arg.transfer
+      eventLogCid = coerceInterfaceContractId @TransferEventsV2.EventLog self
+      senderParties = accountParties admin t.sender
+  requireMatchExpected ("transfer.instrumentId.admin", t.instrumentId.admin) admin
+  require "transfer.requestedAt: must not be in the future" =<< isLedgerTimeGE t.requestedAt
+  require "transfer.executeBefore: must be in the future" =<< isLedgerTimeLT t.executeBefore
+  require "transfer: is not a valid transfer" (isValidTransferV2 t)
+  require "transfer.amount: an item moves whole, as amount 1.0" (t.amount == 1.0)
+  require "transfer.sender: must be a regular account; items are issued with NftRules_OfferMint"
+    (isRegularAccount t.sender)
+  inputCid <- case t.inputHoldingCids of
+    [cid] -> pure cid
+    _ -> abort "transfer.inputHoldingCids: must name exactly one holding, the item"
+  let holdingCid = coerceContractId inputCid : ContractId NftHolding
+  item <- fetch holdingCid
+  require "transfer.inputHoldingCids: the holding is not of the transfer's instrument and sender account"
+    (item.holding.instrumentId == t.instrumentId && item.holding.account == t.sender)
+  require "transfer.inputHoldingCids: the holding is locked" =<< isUnlocked item.holding.lock
+  require "transfer.inputHoldingCids: the holding's operators differ from the registry's"
+    (sort item.operators == sort rules.operators)
+  require "actors: must include every party of the sender account" (all (`elem` arg.actors) senderParties)
+  if t.receiver == burnAccount
+    then do
+      require "transfer.receiver: this registry does not accept burns" rules.burnsAccepted
+      require "actors: a burn is authorized by the sender account's parties only"
+        (all (`elem` senderParties) arg.actors)
+      archive holdingCid
+      logBurn eventLogCid t.sender t.amount t.instrumentId t.meta [inputCid]
+      pure V2.TransferInstructionResult with
+        output = V2.TransferInstructionResult_Completed with receiverHoldingCids = []
+        senderChangeCids = []
+        meta = transferAcceptanceTxHistoryV1ToMeta t emptyMetadata
+    else do
+      require "transfer.receiver: must be a regular account or the burn account" (isRegularAccount t.receiver)
+      require "mode: a soulbound item cannot be transferred or allocated, only burned"
+        (item.nft.mode == NftMode_Transferable)
+      require "transfer.receiver: an item cannot be transferred to its own account (a self-transfer splits or merges holdings)"
+        (t.receiver /= t.sender)
+      let receiverParties = accountParties admin t.receiver
+      require "actors: may only include parties of the sender and receiver accounts"
+        (all (`elem` (senderParties <> receiverParties)) arg.actors)
+      archive holdingCid
+      if all (`elem` arg.actors) receiverParties
+        then do
+          -- Every party of both accounts authorized: complete in one step.
+          receiverCid <- create item with holding = movedTo t.receiver item.holding
+          logTransfer eventLogCid t [] [toInterfaceContractId receiverCid]
+          pure V2.TransferInstructionResult with
+            output = V2.TransferInstructionResult_Completed with
+              receiverHoldingCids = [toInterfaceContractId receiverCid]
+            senderChangeCids = []
+            meta = transferAcceptanceTxHistoryV1ToMeta t emptyMetadata
+        else do
+          lockedCid <- create item with holding = lockedFor t item.holding
+          logMergeSplit eventLogCid admin t.sender [inputCid] "lock for transfer"
+            [toInterfaceContractId lockedCid]
+          instructionCid <- create NftTransferInstruction with
+            admin
+            operators = item.operators
+            transfer = t with inputHoldingCids = [toInterfaceContractId lockedCid]
+            mintItem = None
+            item = Some (itemOf item)
+          pure V2.TransferInstructionResult with
+            output = V2.TransferInstructionResult_Pending with
+              transferInstructionCid = toInterfaceContractId instructionCid
+            senderChangeCids = []
+            meta = emptyMetadata
+
+
+-- Transfer instruction choices
+-------------------------------
+
+data CallSource = CalledFromV1 | CalledFromV2
+  deriving (Eq, Show)
+
+-- | The view of a transfer or a mint offer. `transfer` is as requested; what the
+-- item is appears in `meta` (`itemInstructionMeta`).
+instructionView : NftTransferInstruction -> V2.TransferInstructionView
+instructionView this = V2.TransferInstructionView with
+    originalInstructionCid = None
+    transfer = this.transfer
+    expiresAt = Some this.transfer.executeBefore
+    availableActions = Map.fromList
+      [ (V2.TIA_Accept, [receiverParties])
+      , (V2.TIA_Reject, [receiverParties])
+      , (V2.TIA_Withdraw, [senderParties])
+      ]
+    meta = optional emptyMetadata itemInstructionMeta (optional this.item Some this.mintItem)
+  where
+    senderParties = accountParties this.admin this.transfer.sender
+    receiverParties = accountParties this.admin this.transfer.receiver
+
+-- | Accepted by the receiver account's parties before `executeBefore`: issue
+-- the minted item, or move the locked item to the receiver.
+acceptImpl
+  : CallSource -> NftTransferInstruction
+  -> ContractId V2.TransferInstruction -> V2.TransferInstruction_Accept
+  -> Update V2.TransferInstructionResult
+acceptImpl callSource this self arg = do
+  archiveIfCalledFromV2 callSource self
+  let t = this.transfer
+  checkActors arg.actors [accountParties this.admin t.receiver]
+  require "transfer.executeBefore: the transfer has expired" =<< isLedgerTimeLT t.executeBefore
+  eventLogCid <- eventLogFromContext this.admin arg.extraArgs
+  receiverCid <- case this.mintItem of
+    Some item -> do
+      cid <- toInterfaceContractId <$> create NftHolding with
+        admin = this.admin
+        operators = this.operators
+        holding = itemHoldingView t.receiver item
+        nft = item.nft
+      logMint eventLogCid t.receiver t.amount t.instrumentId t.meta [cid]
+      pure cid
+    None -> do
+      locked <- fetchAndArchiveLocked this
+      cid <- toInterfaceContractId <$> create locked with holding = movedTo t.receiver locked.holding
+      logTransfer eventLogCid t [] [cid]
+      pure cid
+  pure V2.TransferInstructionResult with
+    output = V2.TransferInstructionResult_Completed with receiverHoldingCids = [receiverCid]
+    senderChangeCids = []
+    meta = transferAcceptanceTxHistoryV1ToMeta t emptyMetadata
+
+-- | Rejected by the receiver account's parties, at any time.
+rejectImpl
+  : CallSource -> NftTransferInstruction
+  -> ContractId V2.TransferInstruction -> V2.TransferInstruction_Reject
+  -> Update V2.TransferInstructionResult
+rejectImpl callSource this self arg = do
+  archiveIfCalledFromV2 callSource self
+  checkActors arg.actors [accountParties this.admin this.transfer.receiver]
+  returnToSender this (eventLogFromContext this.admin arg.extraArgs) "transfer rejected"
+
+-- | Withdrawn by the sender account's parties (the registry, for a mint
+-- offer), at any time.
+withdrawImpl
+  : CallSource -> NftTransferInstruction
+  -> ContractId V2.TransferInstruction -> V2.TransferInstruction_Withdraw
+  -> Update V2.TransferInstructionResult
+withdrawImpl callSource this self arg = do
+  archiveIfCalledFromV2 callSource self
+  checkActors arg.actors [accountParties this.admin this.transfer.sender]
+  returnToSender this (eventLogFromContext this.admin arg.extraArgs) "transfer withdrawn"
+
+-- | Unlock the sender's item, or, for a mint offer, issue nothing, in which case
+-- the event log is not read. The lock of a pending transfer has no expiry, so
+-- the item is still locked here, also after the transfer's deadline.
+returnToSender
+  : NftTransferInstruction -> Update (ContractId TransferEventsV2.EventLog) -> Text
+  -> Update V2.TransferInstructionResult
+returnToSender this getEventLog reason = do
+  if isSome this.mintItem
+  then
+    pure V2.TransferInstructionResult with
+      output = V2.TransferInstructionResult_Failed
+      senderChangeCids = []
+      meta = emptyMetadata
+  else do
+    eventLogCid <- getEventLog
+    locked <- fetchAndArchiveLocked this
+    unlockedCid <- toInterfaceContractId <$> create locked with holding = locked.holding with lock = None
+    logMergeSplit eventLogCid this.admin this.transfer.sender this.transfer.inputHoldingCids reason [unlockedCid]
+    pure V2.TransferInstructionResult with
+      output = V2.TransferInstructionResult_Failed
+      senderChangeCids = [unlockedCid]
+      meta = emptyMetadata
+
+-- | The V1 choices are consuming; the V2 choices archive the instruction
+-- themselves.
+archiveIfCalledFromV2 : CallSource -> ContractId V2.TransferInstruction -> Update ()
+archiveIfCalledFromV2 CalledFromV2 self = archive (fromInterfaceContractId @NftTransferInstruction self)
+archiveIfCalledFromV2 CalledFromV1 _ = pure ()
+
+fetchAndArchiveLocked : NftTransferInstruction -> Update NftHolding
+fetchAndArchiveLocked this = do
+  let t = this.transfer
+  lockedCid <- case t.inputHoldingCids of
+    [cid] -> pure (coerceContractId cid : ContractId NftHolding)
+    _ -> abort "transfer.inputHoldingCids: a transfer names exactly one locked holding"
+  locked <- fetch lockedCid
+  require "locked holding: does not match the transfer"
+    ( locked.admin == this.admin
+        && sort locked.operators == sort this.operators
+        && locked.holding.instrumentId == t.instrumentId
+        && locked.holding.account == t.sender
+        && isSome locked.holding.lock
+        && optional True (== itemOf locked) this.item )
+  archive lockedCid
+  pure locked
+
+
+-- Allocations (delivery versus payment)
+----------------------------------------
+
+-- | The content of an item allocated to a transfer leg, kept until the
+-- receiver's allocation settles and creates the receiver's holding from it.
+-- The sender's allocation archives the locked holding in the same batch, in
+-- either order (`NftSettlementBatch`), so the item is consumed only together
+-- with its sender's allocation. Ended with the sender's allocation if it is
+-- withdrawn, cancelled or revoked. The receiver does not see it: a receipt
+-- allocation binds only the instrument id, and until the sender allocates the
+-- item the registry can still change its content. Before paying, a buyer
+-- verifies the seller's current holding, disclosed to it, with
+-- `Nft_PublicFetch`.
+template NftAllocatedItem
+  with
+    admin : Party
+    operators : [Party]
+    settlement : AllocationV2.SettlementInfo
+    transferLegId : Text
+    sender : V2.Account
+    receiver : V2.Account
+    holding : V2.HoldingView
+      -- ^ The item as the sender held it, unlocked.
+    nft : NftView
+  where
+    signatory admin, operators
+    observer accountParties admin sender
+    ensure null (holdingProblems admin operators holding nft) && isNone holding.lock
+
+-- | A CIP-0112 allocation of this registry: an account's authorization of
+-- its sides of a settlement's transfer legs. It sends at most one item, held
+-- locked until settlement, and may receive any number.
+template NftAllocation
+  with
+    admin : Party
+    operators : [Party]
+    settlement : AllocationV2.SettlementInfo
+    allocation : AllocationV2.AllocationSpecification
+    createdAt : Time
+      -- ^ When the authorizer requested the allocation: the `requestedAt` it
+      -- gave. The ledger checks only that it is not in the future.
+    lockedHolding : Optional (ContractId NftHolding)
+      -- ^ The item this allocation sends, locked; `None` for a receipt allocation.
+    allocatedItem : Optional (ContractId NftAllocatedItem)
+      -- ^ That item's content for the receiver's allocation.
+  where
+    signatory admin, operators, accountParties admin allocation.authorizer
+    observer settlement.executors
+
+    interface instance AllocationV2.Allocation for NftAllocation where
+      view = AllocationV2.AllocationView with
+        originalAllocationCid = None
+        settlement
+        allocation
+        holdingCids = map toInterfaceContractId (optionalToList lockedHolding)
+        createdAt
+        numIterations = 0
+        expiresAt = allocation.settlementDeadline
+        availableActions = allocationV2_availableActionsDefault settlement.executors allocation
+        meta = emptyMetadata
+      allocation_settleExtraObservers _ = []
+      allocation_cancelExtraObservers _ = []
+      allocation_withdrawExtraObservers _ = []
+      allocation_settleImpl = settleAllocationImpl this
+      allocation_cancelImpl self arg =
+        allocationV2_cancelDefaultImpl (toInterface this) self arg
+          (releaseAllocation this arg.extraArgs "allocation cancelled")
+      allocation_withdrawImpl self arg = do
+        archiveAndCheckActors self arg.actors [[accountPrincipal admin allocation.authorizer]]
+        ensureWithdrawIsAllowed allocation
+        (authorizerHoldingCids, meta) <- releaseAllocation this arg.extraArgs "allocation withdrawn"
+        pure AllocationV2.AllocationResult with
+          output = AllocationV2.AllocationResult_Withdrawn
+          authorizerHoldingCids
+          meta
+
+    -- | Revoke the revocable item this allocation has locked, ending the
+    -- allocation and its allocated item with it. Called through
+    -- `NftHolding_Revoke`; refused for another holding and for an item that is
+    -- not revocable.
+    choice NftAllocation_RevokeLockedItem : ()
+      with
+        holdingCid : ContractId NftHolding
+        rulesCid : ContractId NftRules
+        reason : Text
+      controller admin
+      do
+        require "pending: the allocation does not hold this item" (lockedHolding == Some holdingCid)
+        item <- fetch holdingCid
+        mapA_ archive allocatedItem
+        revokeItem holdingCid item rulesCid reason
+
+-- | The proof that an allocation is being settled inside this registry's
+-- `SettlementFactory_SettleBatch`, which has checked that the batch holds both
+-- sides of every transfer leg. Created and archived by `settleBatchImpl` in the
+-- same transaction, and required by `Allocation_Settle`, so no allocation
+-- settles without the other side of its legs. Signed by the registry and its
+-- operators, which create it only through this code (security consideration 1),
+-- so the registry and the executors cannot make one for a direct settlement.
+template NftSettlementBatch
+  with
+    admin : Party
+    operators : [Party]
+    settlement : AllocationV2.SettlementInfo
+    allocationCids : [ContractId NftAllocation]
+      -- ^ The batch's allocations.
+    allocatedItems : TextMap.TextMap (ContractId NftAllocatedItem)
+      -- ^ The batch's allocated items, by transfer-leg id, taken from its
+      -- senders' allocations.
+  where
+    signatory admin, operators
+
+-- | `AllocationFactory_Allocate`. The authorizer's parties allocate their
+-- account's sides of a settlement's legs, each of amount `1.0` in a
+-- conforming instrument of this registry, with a regular account on the other
+-- side. An allocation that sends an item names that item's holding as its one
+-- input, and the item must be transferable; the holding is locked until the
+-- settlement deadline, or with no deadline until the allocation ends. A receipt
+-- allocation names no holding.
+allocateImpl
+  : NftRules -> ContractId AllocationInstructionV2.AllocationFactory -> AllocationInstructionV2.AllocationFactory_Allocate
+  -> Update AllocationInstructionV2.AllocationInstructionResult
+allocateImpl rules self arg = do
+  let admin = rules.admin
+      spec = arg.allocation
+      authorizer = spec.authorizer
+      eventLogCid = coerceInterfaceContractId @TransferEventsV2.EventLog self
+      legs = spec.transferLegSides
+      senderLegs = filter (\leg -> leg.side == AllocationV2.SenderSide) legs
+  requireMatchExpected ("allocation.admin", spec.admin) admin
+  require "settlement: is not a valid settlement" (isValidSettlementInfoV2 arg.settlement)
+  require "allocation: is not a valid allocation of conforming NFT instruments"
+    (isValidAllocationSpecificationV2 (isSome . parseNftInstrumentIdText) spec)
+  require "allocation.authorizer: must be a regular account" (isRegularAccount authorizer)
+  checkActors arg.actors [accountParties admin authorizer]
+  require "requestedAt: must not be in the future" =<< isLedgerTimeGE arg.requestedAt
+  forA_ spec.settlementDeadline $
+    require "allocation.settlementDeadline: must be in the future" <=< isLedgerTimeLT
+  require "allocation.nextIterationFunding: iterated settlement is not supported" (isNone spec.nextIterationFunding)
+  forA_ legs $ \leg -> do
+    require "transferLegSides: an item moves whole, as amount 1.0" (leg.amount == 1.0)
+    require "transferLegSides: the other side must be a regular account" (isRegularAccount leg.otherside)
+    require "transferLegSides: the other side must be another account" (leg.otherside /= authorizer)
+  (lockedHolding, allocatedItem) <- case (senderLegs, arg.inputHoldingCids) of
+    ([], []) -> pure (None, None)
+    ([leg], [inputCid]) -> do
+      let holdingCid = coerceContractId inputCid : ContractId NftHolding
+      item <- fetch holdingCid
+      require "inputHoldingCids: the holding is not the sent instrument in the authorizer's account"
+        (item.holding.instrumentId == V2.InstrumentId admin leg.instrumentId && item.holding.account == authorizer)
+      require "inputHoldingCids: the holding is locked" =<< isUnlocked item.holding.lock
+      require "inputHoldingCids: the holding's operators differ from the registry's"
+        (sort item.operators == sort rules.operators)
+      require "mode: a soulbound item cannot be transferred or allocated, only burned"
+        (item.nft.mode == NftMode_Transferable)
+      archive holdingCid
+      let unlocked = item.holding with lock = None
+      lockedCid <- create item with
+        holding = unlocked with
+          lock = Some V2.Lock with
+            holders = [admin]
+            expiresAt = spec.settlementDeadline
+            expiresAfter = None
+            context = Some "allocation"
+      logMergeSplit eventLogCid admin authorizer [inputCid] "lock for allocation"
+        [toInterfaceContractId lockedCid]
+      itemCid <- create NftAllocatedItem with
+        admin
+        operators = item.operators
+        settlement = arg.settlement
+        transferLegId = leg.transferLegId
+        sender = authorizer
+        receiver = leg.otherside
+        holding = unlocked
+        nft = item.nft
+      pure (Some lockedCid, Some itemCid)
+    ([_], _) -> abort "inputHoldingCids: an allocation that sends an item names exactly that item's holding"
+    ([], _) -> abort "inputHoldingCids: an allocation that only receives names no holding"
+    _ -> abort "transferLegSides: an allocation sends at most one item; allocate each item separately"
+  allocationCid <- create NftAllocation with
+    admin
+    operators = rules.operators
+    settlement = arg.settlement
+    allocation = spec
+    createdAt = arg.requestedAt
+    lockedHolding
+    allocatedItem
+  pure AllocationInstructionV2.AllocationInstructionResult with
+    output = AllocationInstructionV2.AllocationInstructionResult_Completed with
+      allocationCid = toInterfaceContractId allocationCid
+    authorizerChangeCids = TextMap.empty
+    meta = emptyMetadata
+
+-- | `SettlementFactory_SettleBatch`, called by the settlement's executors.
+-- Validates the batch as Splice's default does (it holds both sides of every
+-- transfer leg, and nothing else), then requires every allocation to be this
+-- registry's own `NftAllocation`: settling runs the allocation's code with the
+-- registry's authority, so an allocation of another template must never be
+-- exercised here. Each allocation is settled with the registry's rules and the
+-- batch's `NftSettlementBatch` in its context; the batch archives that proof
+-- once every allocation has settled.
+settleBatchImpl
+  : NftRules -> ContractId AllocationV2.SettlementFactory -> AllocationV2.SettlementFactory_SettleBatch
+  -> Update AllocationV2.SettlementFactory_SettleBatchResult
+settleBatchImpl rules self arg = do
+  let admin = rules.admin
+  checkActors arg.actors [arg.settlement.executors]
+  validated <- fetchAndValidateAllocations admin arg
+  allocations <- forA validated $ \(finalized, _) -> do
+    let allocationCid = coerceContractId finalized.allocationCid : ContractId NftAllocation
+    allocation <- fetch allocationCid
+    require "allocations: is not one of this registry's allocations"
+      (allocation.admin == admin && sort allocation.operators == sort rules.operators)
+    pure (finalized, allocation)
+  batchCid <- create NftSettlementBatch with
+    admin
+    operators = rules.operators
+    settlement = arg.settlement
+    allocationCids = [ coerceContractId finalized.allocationCid | (finalized, _) <- allocations ]
+    allocatedItems = TextMap.fromList
+      [ (leg.transferLegId, itemCid)
+      | (_, allocation) <- allocations
+      , Some itemCid <- [allocation.allocatedItem]
+      , leg <- allocation.allocation.transferLegSides
+      , leg.side == AllocationV2.SenderSide ]
+  let context = ChoiceContext with
+        values = TextMap.fromList
+          [ (rulesContextKey, AV_ContractId (toAnyContractId self))
+          , (settlementBatchContextKey, AV_ContractId (toAnyContractId batchCid)) ]
+  allocationSettleResults <- forA allocations $ \(finalized, _) ->
+    exercise finalized.allocationCid AllocationV2.Allocation_Settle with
+      actors = dedupSort (admin :: arg.settlement.executors)
+      extraTransferLegSides = []
+      nextIterationFunding = None
+      extraArgs = ExtraArgs with context; meta = emptyMetadata
+  archive batchCid
+  pure AllocationV2.SettlementFactory_SettleBatchResult with
+    allocationSettleResults
+    meta = emptyMetadata
+
+-- | `Allocation_Settle`, by the registry and the executors before the
+-- settlement deadline, and only inside this registry's
+-- `SettlementFactory_SettleBatch`: the context must name the batch's
+-- `NftSettlementBatch`, which lists this allocation. The sent item's locked
+-- holding is archived, and each received item is created in the authorizer's
+-- account from the `NftAllocatedItem` the batch names for its leg, keeping its
+-- instrument id, content and `Nft` view. A direct exercise on one allocation
+-- is refused, so the two sides of an item leg never settle apart.
+settleAllocationImpl
+  : NftAllocation -> ContractId AllocationV2.Allocation -> AllocationV2.Allocation_Settle
+  -> Update AllocationV2.AllocationResult
+settleAllocationImpl this self arg = do
+  let admin = this.admin
+      spec = this.allocation
+  archiveAndCheckActors self arg.actors [dedupSort (admin :: this.settlement.executors)]
+  validateNextIterationArgs "Allocation_Settle" False arg.extraTransferLegSides arg.nextIterationFunding
+  forA_ spec.settlementDeadline $
+    require "allocation.settlementDeadline: has passed" <=< isLedgerTimeLT
+  eventLogCid <- eventLogFromContext admin arg.extraArgs
+  batch <- case TextMap.lookup settlementBatchContextKey arg.extraArgs.context.values of
+    Some (AV_ContractId anyCid) -> fetch (fromAnyContractId anyCid : ContractId NftSettlementBatch)
+    _ -> abort "Allocation_Settle: an allocation settles only through this registry's SettlementFactory_SettleBatch, which settles both sides of every transfer leg together"
+  require "Allocation_Settle: the settlement batch is not this registry's batch of this allocation"
+    ( batch.admin == admin
+        && sort batch.operators == sort this.operators
+        && batch.settlement == this.settlement
+        && fromInterfaceContractId @NftAllocation self `elem` batch.allocationCids )
+  inputs <- case this.lockedHolding of
+    None -> pure []
+    Some lockedCid -> do
+      locked <- fetch lockedCid
+      require "locked holding: does not match the allocation"
+        (locked.admin == admin && locked.holding.account == spec.authorizer && isSome locked.holding.lock)
+      archive lockedCid
+      pure [toInterfaceContractId lockedCid]
+  outputs <- forA [ leg | leg <- spec.transferLegSides, leg.side == AllocationV2.ReceiverSide ] $ \leg -> do
+    itemCid <- optional
+      (abort ("settlement batch: no allocated item for transfer leg " <> leg.transferLegId))
+      pure
+      (TextMap.lookup leg.transferLegId batch.allocatedItems)
+    item <- fetch itemCid
+    require ("allocated item: does not match transfer leg " <> leg.transferLegId)
+      ( item.admin == admin
+          && sort item.operators == sort this.operators
+          && item.settlement == this.settlement
+          && item.transferLegId == leg.transferLegId
+          && item.sender == leg.otherside
+          && item.receiver == spec.authorizer
+          && item.holding.instrumentId == V2.InstrumentId admin leg.instrumentId )
+    archive itemCid
+    receivedCid <- create NftHolding with
+      admin
+      operators = this.operators
+      holding = movedTo spec.authorizer item.holding
+      nft = item.nft
+    pure (item.holding.instrumentId.id, toInterfaceContractId @V2.Holding receivedCid)
+  logAllocationSettlement eventLogCid inputs spec (map snd outputs)
+  pure AllocationV2.AllocationResult with
+    output = AllocationV2.AllocationResult_Settled with nextIterationAllocationCid = None
+    authorizerHoldingCids = TextMap.fromListWithR (<>) [ (instrumentId, [cid]) | (instrumentId, cid) <- outputs ]
+    meta = emptyMetadata
+
+-- | End an allocation without settling it: the allocated item is ended and
+-- the sent item unlocked. Once the settlement deadline has passed, the item's
+-- lock has expired and the item is free (it may already have moved on), so it
+-- is left as it is.
+releaseAllocation : NftAllocation -> ExtraArgs -> Text -> Update (TextMap.TextMap [ContractId V2.Holding], Metadata)
+releaseAllocation this extraArgs reason = do
+  mapA_ archive this.allocatedItem
+  expired <- optional (pure False) isLedgerTimeGE this.allocation.settlementDeadline
+  case this.lockedHolding of
+    Some lockedCid | not expired -> do
+      eventLogCid <- eventLogFromContext this.admin extraArgs
+      locked <- fetch lockedCid
+      require "locked holding: does not match the allocation"
+        (locked.admin == this.admin && locked.holding.account == this.allocation.authorizer)
+      archive lockedCid
+      unlockedCid <- toInterfaceContractId <$> create locked with holding = locked.holding with lock = None
+      logMergeSplit eventLogCid this.admin this.allocation.authorizer [toInterfaceContractId lockedCid] reason [unlockedCid]
+      pure (TextMap.fromList [(locked.holding.instrumentId.id, [unlockedCid])], emptyMetadata)
+    _ -> pure (TextMap.empty, emptyMetadata)
+
+
+-- Helpers
+----------
+
+-- | Who signs a holding (custody): the registry and its operators, and, unless
+-- the item is revocable (`revocable = Some True`), the account's parties.
+holdingCustodians : Party -> [Party] -> V2.Account -> NftView -> [Party]
+holdingCustodians admin operators account nft =
+  admin :: operators <> (if registryCustody nft then [] else accountParties admin account)
+
+-- | A revocable item is in the registry's custody: only the registry and its
+-- operators sign it.
+registryCustody : NftView -> Bool
+registryCustody nft = nft.revocable == Some True
+
+-- | Revoke an item: check it is revocable and the reason, archive it and report
+-- the burn. The caller's authority must cover the holding's signatories, which
+-- for a revocable item are the registry and its operators.
+revokeItem : ContractId NftHolding -> NftHolding -> ContractId NftRules -> Text -> Update ()
+revokeItem holdingCid item rulesCid reason = do
+  require "revocable: the item was not issued as revocable" (registryCustody item.nft)
+  require "reason: must be non-empty" (not (T.isEmpty reason))
+  eventLogCid <- registryEventLog item.admin rulesCid
+  archive holdingCid
+  logNftRevoke eventLogCid (toInterfaceContractId holdingCid) item.holding reason
+
+-- | The registry's event log, read from the choice context the registry's
+-- off-ledger API supplies. It must be this registry's `NftRules`: an event
+-- log of another template would run its own code with the authority of the
+-- instruction's signatories.
+eventLogFromContext : Party -> ExtraArgs -> Update (ContractId TransferEventsV2.EventLog)
+eventLogFromContext admin extraArgs =
+  case TextMap.lookup rulesContextKey extraArgs.context.values of
+    Some (AV_ContractId anyCid) -> registryEventLog admin (fromAnyContractId anyCid)
+    _ -> abort ("extraArgs.context: " <> rulesContextKey <> " must name the registry's NftRules contract")
+
+-- | Check that a rules contract is this registry's, and use it as the event log.
+registryEventLog : Party -> ContractId NftRules -> Update (ContractId TransferEventsV2.EventLog)
+registryEventLog admin rulesCid = do
+  rules <- fetch rulesCid
+  require "rules: belong to another registry" (rules.admin == admin)
+  pure (toInterfaceContractId rulesCid)
+
+-- | Fetch the rules a contract moves to when its operators are replaced: the
+-- registry's own, signed by exactly the new operators that authorize the move,
+-- and by others than the contract has now.
+fetchRulesOfNewOperators : Party -> [Party] -> [Party] -> ContractId NftRules -> Update NftRules
+fetchRulesOfNewOperators admin operators newOperators rulesCid = do
+  rules <- fetch rulesCid
+  require "rules: belong to another registry" (rules.admin == admin)
+  require "newOperators: must be the operators of the rules" (sort newOperators == sort rules.operators)
+  requireNoProblems "newOperators" (operatorChangeProblems admin operators newOperators)
+  require "newOperators: already sign this contract" (sort newOperators /= sort operators)
+  pure rules
+
+-- | What a holding carries besides its account and lock.
+itemOf : NftHolding -> NftItem
+itemOf item = NftItem with
+  instrumentId = item.holding.instrumentId
+  meta = item.holding.meta
+  nft = item.nft
+
+-- | The holding moved to another account, unlocked; everything else is kept.
+movedTo : V2.Account -> V2.HoldingView -> V2.HoldingView
+movedTo account holding = holding with
+  account
+  lock = None
+
+-- | The holding locked for the registry while the transfer is pending. The lock
+-- has no expiry: a wallet never sees an expired lock on an item whose
+-- instruction still exists. Rejecting or withdrawing the instruction, at any
+-- time, releases it.
+lockedFor : V2.Transfer -> V2.HoldingView -> V2.HoldingView
+lockedFor transfer holding = holding with
+  lock = Some V2.Lock with
+    holders = [transfer.instrumentId.admin]
+    expiresAt = None
+    expiresAfter = None
+    context = Some "transfer offer"
+
+-- | Unlocked, or locked with an absolute deadline that has passed. A lock with
+-- only a relative deadline counts as locked.
+-- Compares the ledger time only for a lock with a deadline.
+isUnlocked : Optional V2.Lock -> Update Bool
+isUnlocked None = pure True
+isUnlocked (Some lock) = optional (pure False) isLedgerTimeGE lock.expiresAt
+
+-- | The elements that occur more than once, each named once.
+repeated : Ord a => [a] -> [a]
+repeated xs = [ x | x :: _ :: _ <- group (sort xs) ]
+
+registryPartiesProblems : Party -> [Party] -> [Text]
+registryPartiesProblems admin operators =
+  [ "operators: must not include the registry" | admin `elem` operators ] <>
+  [ "operators: must be distinct" | not (unique operators) ]
+
+-- | Whether a proposal still waits for approvals: `approved` are distinct
+-- parties of `required`, and not all of them.
+awaitsApproval : [Party] -> [Party] -> Bool
+awaitsApproval required approved =
+  unique approved
+    && all (`elem` required) approved
+    && length approved < length required
+
+-- | The parties that approve an operator change besides the registry.
+changingOperators : [Party] -> [Party] -> [Party]
+changingOperators oldOperators newOperators = dedupSort (oldOperators <> newOperators)
+
+-- | Problems with an `NftOperatorChange`, which replaces one non-empty set of
+-- operators by another.
+operatorReplacementProblems : Party -> [Party] -> [Party] -> [Text]
+operatorReplacementProblems admin oldOperators newOperators =
+  [ "oldOperators: must be non-empty" | null oldOperators ] <>
+  [ "newOperators: must be non-empty" | null newOperators ] <>
+  [ "newOperators: are the old operators" | sort oldOperators == sort newOperators ] <>
+  registryPartiesProblems admin oldOperators <>
+  registryPartiesProblems admin newOperators
+
+-- | Problems with replacing a registry's operators. Dropping to none would
+-- leave its items signed by the registry alone.
+operatorChangeProblems : Party -> [Party] -> [Party] -> [Text]
+operatorChangeProblems admin operators newOperators =
+  [ "operators: a registry with operators must keep at least one"
+  | null newOperators && not (null operators) ] <>
+  registryPartiesProblems admin newOperators
+
+itemProblems : Party -> NftItem -> V2.Account -> [Text]
+itemProblems admin item receiver =
+  [ "item.instrumentId.admin: must be the registry" | item.instrumentId.admin /= admin ] <>
+  nftHoldingProblems (itemHoldingView receiver item) <>
+  nftViewProblems item.instrumentId item.nft
+
+holdingProblems : Party -> [Party] -> V2.HoldingView -> NftView -> [Text]
+holdingProblems admin operators holding nft =
+  registryPartiesProblems admin operators <>
+  [ "instrumentId.admin: must be the registry" | holding.instrumentId.admin /= admin ] <>
+  nftHoldingProblems holding <>
+  nftViewProblems holding.instrumentId nft <>
+  [ "lock.holders: must be non-empty" | Some lock <- [holding.lock], null lock.holders ]

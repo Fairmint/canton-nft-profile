@@ -1,0 +1,879 @@
+-- | The conformance suite must refuse implementations that break the profile, and accept the ones
+-- that follow it in another way than the reference. Each test wraps the reference registry
+-- (`NftProfileReference-v01`) in such an implementation, or uses a small one of its own, and names
+-- the check that must fail, warn or pass, with a part of the message.
+module NftConformance.TestSuiteMutants where
+
+import DA.Action (unless)
+import DA.Assert ((===))
+import DA.Foldable (forA_)
+import DA.Map qualified as Map
+import DA.Optional (fromSomeNote, isNone)
+import DA.Text qualified as T
+import DA.TextMap qualified as TextMap
+import DA.Time (addRelTime, days)
+
+import Daml.Script
+
+import Splice.Api.Token.MetadataV1
+import Splice.Api.Token.HoldingV2 qualified as V2
+import Splice.Api.Token.TransferInstructionV2 qualified as V2
+import Splice.Api.Token.TransferEventsV2 qualified as TransferEventsV2
+import Splice.Api.Token.AllocationV2 qualified as AllocationV2
+import Splice.Api.Token.AllocationInstructionV2 qualified as AllocationInstructionV2
+import Splice.Api.Token.NonFungible.V1
+import Splice.TokenStandard.Utils
+  ( accountParties
+  , burnAccount
+  , logBurn
+  , logMergeSplit
+  , logMint
+  , logTransfer
+  , mintAccount
+  , allocationFactoryV2_privateAsset_allocateExtraObserversDefaultImpl
+  , eventLog_holdingsChangeDefaultImpl
+  , publicFetchDefaultImpl
+  , settlementFactoryV2_privateAsset_settleBatchExtraObserversDefaultImpl
+  , transferFactoryV2_privateAsset_transferExtraObserversDefaultImpl
+  )
+
+import Nft.Profile.Utils
+import Nft.Profile.Reference
+import Nft.Profile.Conformance
+
+import NftConformance.TestReference
+
+
+-- | The check must fail, for the reason the message names.
+expectCheckFails : Text -> Text -> Script () -> Script ()
+expectCheckFails label expected check = do
+  outcome <- tryFailureStatus check
+  case outcome of
+    Left failure -> assertMsg (label <> ": the check failed for another reason: " <> failure.message) $
+      expected `T.isInfixOf` failure.message
+    Right () -> fail (label <> ": the check passed an implementation it must refuse")
+
+-- | Run one check of the suite by its name.
+resultOf : Adapter -> Text -> Script CheckOutcome
+resultOf adapter name = case filter (\check -> check.name == name) conformanceChecks of
+  [check] -> (.outcome) <$> runCheck adapter check
+  _ -> fail ("no check is named " <> name)
+
+-- | The named check ends as a failure whose message holds the text.
+expectFailed : Adapter -> Text -> Text -> Script ()
+expectFailed adapter name expected = do
+  outcome <- resultOf adapter name
+  case outcome of
+    Failed message | expected `T.isInfixOf` message -> pure ()
+    other -> fail (name <> ": expected a failure with " <> show expected <> ", got " <> show other)
+
+-- | The named check ends as a warning whose message holds the text, and as a failure for a strict
+-- adapter.
+expectWarned : Adapter -> Text -> Text -> Script ()
+expectWarned adapter name expected = do
+  outcome <- resultOf (withOtherIds "-lenient" adapter with strict = False) name
+  case outcome of
+    Warning message | expected `T.isInfixOf` message -> pure ()
+    other -> fail (name <> ": expected a warning with " <> show expected <> ", got " <> show other)
+  expectFailed (withOtherIds "-strict" adapter with strict = True) name expected
+
+-- | The adapter with the given ending on every token id, to run a check a second time: the registry
+-- may not issue an id twice.
+withOtherIds : Text -> Adapter -> Adapter
+withOtherIds ending adapter = adapter with
+    offerMint = \account tokenId -> adapter.offerMint account (other tokenId)
+    tokenIdOf = \tokenId -> adapter.tokenIdOf (other tokenId)
+  where
+    other tokenId = tokenId <> ending
+
+-- | The whole suite passes, with exactly these warnings.
+expectConforms : [Text] -> Adapter -> Script ()
+expectConforms warnings adapter = do
+  results <- conformanceReport adapter with strict = False
+  unless (null (failedChecks results)) $
+    fail (T.intercalate "\n" [ renderResult result | result <- results, result.name `elem` failedChecks results ])
+  warnedChecks results === warnings
+
+
+-- Uniqueness per owner
+-----------------------
+
+-- | Uniqueness keyed by (owner, id): the registry refuses a second offer of an id to an owner who
+-- holds it or has an offer of it pending, and issues it to anyone else.
+perOwnerUniquenessAdapter : Registry -> Adapter
+perOwnerUniquenessAdapter registry = base with
+    label = "mu"
+    offerMint = \account tokenId -> do
+      let owner = fromSomeNote "the account's owner" account.owner
+          instrumentId = nftInstrumentId registry.admin "posters" tokenId
+      held <- queryInterface @V2.Holding owner
+      pending <- queryInterface @V2.TransferInstruction owner
+      let duplicate =
+            any (\(_, h) -> fmap (.instrumentId) h == Some instrumentId) held
+              || any (\(_, i) -> fmap (.transfer.instrumentId) i == Some instrumentId) pending
+      offer <- base.offerMint account tokenId
+      -- The owner cannot exercise the registry's choice: the duplicate offer is refused.
+      pure if duplicate then offer with submitters = [owner] else offer
+  where
+    base = referenceAdapter "mu" registry "posters" transferable
+
+test_suite_refuses_per_owner_uniqueness : Script ()
+test_suite_refuses_per_owner_uniqueness = do
+  registry <- setupRegistry "mu" True
+  expectCheckFails "uniqueness per owner" "an id that has an active holding" $
+    checkEnforcedUniqueness (perOwnerUniquenessAdapter registry)
+
+
+-- Ids issued again
+-------------------
+
+-- | Uniqueness among active items only: the registry refuses an id while a holding or an open offer
+-- has it, and issues it again once the item or the offer is gone.
+activeOnlyUniquenessAdapter : Registry -> Adapter
+activeOnlyUniquenessAdapter registry = base with
+    offerMint = \account tokenId -> do
+      let instrumentId = nftInstrumentId registry.admin "posters" tokenId
+      held <- queryInterface @V2.Holding registry.admin
+      open <- queryInterface @V2.TransferInstruction registry.admin
+      let duplicate =
+            any (\(_, h) -> fmap (.instrumentId) h == Some instrumentId) held
+              || any (\(_, i) -> fmap (.transfer.instrumentId) i == Some instrumentId) open
+      offer <- base.offerMint account tokenId
+      -- A party other than the registry cannot exercise its choice: the duplicate offer is refused.
+      pure if duplicate then offer with submitters = accountParties registry.admin account else offer
+  where
+    base = referenceAdapter "ma" registry "posters" transferableRevocable
+
+test_suite_refuses_uniqueness_among_active_items : Script ()
+test_suite_refuses_uniqueness_among_active_items = do
+  registry <- setupRegistry "ma" True
+  let adapter = activeOnlyUniquenessAdapter registry
+  expectCheckFails "an id reissued after its offer failed" "an id whose mint offer was rejected" (checkEnforcedUniqueness adapter)
+  checkUniquenessAfterTransfer adapter
+  expectCheckFails "an id reissued after a burn" "an id whose item was burned" (checkUniquenessAfterBurn adapter)
+  expectCheckFails "an id reissued after a revocation" "an id whose item was revoked" (checkUniquenessAfterRevocation adapter)
+
+-- | A record of an id the registry offered.
+template OfferedId
+  with
+    admin : Party
+    tokenId : Text
+  where
+    signatory admin
+
+-- | A registry that never offers an id twice, except the one named.
+forgetfulAdapter : Registry -> Text -> Adapter
+forgetfulAdapter registry forgotten = base with
+    offerMint = \account tokenId -> do
+      offered <- queryFilter @OfferedId registry.admin (\record -> record.tokenId == tokenId)
+      offer <- base.offerMint account tokenId
+      if null offered || tokenId == forgotten
+        then do
+          _ <- submit registry.admin do createCmd OfferedId with admin = registry.admin; tokenId
+          pure offer
+        else pure offer with submitters = accountParties registry.admin account
+  where
+    base = referenceAdapter "mf" registry "posters" transferableRevocable
+
+-- | Every way an id can have been issued before is tried on its own.
+test_suite_refuses_each_reissued_id : Script ()
+test_suite_refuses_each_reissued_id = do
+  forA_
+    [ (checkEnforcedUniqueness, "unique-1", "an id that has an active holding")
+    , (checkEnforcedUniqueness, "unique-open", "an id that has an open mint offer")
+    , (checkEnforcedUniqueness, "unique-rejected", "an id whose mint offer was rejected")
+    , (checkEnforcedUniqueness, "unique-withdrawn", "an id whose mint offer was withdrawn")
+    , (checkEnforcedUniqueness, "unique-lapsed", "an id whose mint offer has lapsed")
+    , (checkUniquenessAfterTransfer, "unique-moved", "an id whose item was transferred")
+    , (checkUniquenessAfterBurn, "unique-burned", "an id whose item was burned")
+    , (checkUniquenessAfterRevocation, "unique-revoked", "an id whose item was revoked")
+    ] $ \(check, tokenId, expected) -> do
+      registry <- setupRegistry "mf" True
+      expectCheckFails ("reissuing " <> tokenId) expected (check (forgetfulAdapter registry tokenId))
+  -- A registry that forgets none of them passes.
+  registry <- setupRegistry "mf" True
+  let adapter = forgetfulAdapter registry ""
+  checkEnforcedUniqueness adapter
+  checkUniquenessAfterTransfer adapter
+  checkUniquenessAfterBurn adapter
+  checkUniquenessAfterRevocation adapter
+
+
+-- Transfer instructions that outlive their acceptance
+------------------------------------------------------
+
+-- | A transfer instruction signed by the sender alone, so the registry does not see it, whose
+-- choices act on the registry's instruction but leave this one active.
+template LingeringInstruction
+  with
+    sender : Party
+    receiver : Party
+    watcher : Party
+    inner : ContractId V2.TransferInstruction
+    instruction : V2.TransferInstructionView
+  where
+    signatory sender
+    observer receiver, watcher
+
+    interface instance V2.TransferInstruction for LingeringInstruction where
+      view = instruction
+      transferInstruction_acceptExtraObservers _ = []
+      transferInstruction_rejectExtraObservers _ = []
+      transferInstruction_withdrawExtraObservers _ = []
+      transferInstruction_acceptImpl _ arg = exercise inner arg
+      transferInstruction_rejectImpl _ arg = exercise inner arg
+      transferInstruction_withdrawImpl _ arg = exercise inner arg
+
+-- | A transfer factory that runs the registry's and hands out a `LingeringInstruction` for every
+-- pending transfer.
+template LingeringTransferFactory
+  with
+    admin : Party
+    watcher : Party
+    rulesCid : ContractId NftRules
+  where
+    signatory admin
+
+    interface instance V2.TransferFactory for LingeringTransferFactory where
+      view = V2.TransferFactoryView with admin; meta = emptyMetadata
+      transferFactory_transferExtraObservers = transferFactoryV2_privateAsset_transferExtraObserversDefaultImpl
+      transferFactory_publicFetchImpl = publicFetchDefaultImpl this
+      transferFactory_transferImpl _ arg = do
+        result <- exercise (toInterfaceContractId @V2.TransferFactory rulesCid) arg
+        case result.output of
+          V2.TransferInstructionResult_Pending inner -> do
+            instruction <- view <$> fetch inner
+            lingering <- create LingeringInstruction with
+              sender = fromSomeNote "sender" arg.transfer.sender.owner
+              receiver = fromSomeNote "receiver" arg.transfer.receiver.owner
+              watcher
+              inner
+              instruction
+            pure result with output = V2.TransferInstructionResult_Pending (toInterfaceContractId lingering)
+          _ -> pure result
+
+lingeringAdapter : Registry -> Party -> ContractId LingeringTransferFactory -> Adapter
+lingeringAdapter registry watcher factoryCid = base with
+    transferFactory = Some \_ -> do
+      factory <- factoryOf registry
+      disclosure <- fromSomeNote "factory disclosure" <$> queryDisclosure registry.admin factoryCid
+      pure factory with
+        factoryCid = toInterfaceContractId factoryCid
+        disclosures = disclosure :: factory.disclosures
+    instructionArgs = \_ cid -> do
+      lingering <- query @LingeringInstruction watcher
+      case [ l.inner | (lcid, l) <- lingering, toInterfaceContractId lcid == cid ] of
+        inner :: _ -> instructionArgsOf registry inner
+        [] -> instructionArgsOf registry cid
+  where
+    base = referenceAdapter "ml" registry "posters" transferable
+
+test_suite_refuses_lingering_instructions : Script ()
+test_suite_refuses_lingering_instructions = do
+  registry <- setupRegistry "ml" True
+  watcher <- allocateParty "ml-watcher"
+  factoryCid <- submit registry.admin do
+    createCmd LingeringTransferFactory with admin = registry.admin; watcher; rulesCid = registry.rulesCid
+  expectCheckFails "an accepted transfer instruction that stays active" "must be archived" $
+    checkTransferable (lingeringAdapter registry watcher factoryCid)
+
+
+-- Iterated settlement that keeps the item
+------------------------------------------
+
+-- | A next-iteration allocation that still lists the delivered item and holds a holding of it.
+template NextIterationAllocation
+  with
+    admin : Party
+    parties : [Party]
+    allocationView : AllocationV2.AllocationView
+  where
+    signatory admin
+    observer parties
+
+    interface instance AllocationV2.Allocation for NextIterationAllocation where
+      view = allocationView
+      allocation_settleExtraObservers _ = []
+      allocation_cancelExtraObservers _ = []
+      allocation_withdrawExtraObservers _ = []
+      allocation_settleImpl _ _ = pure foreignResult
+      allocation_cancelImpl _ _ = pure foreignResult
+      allocation_withdrawImpl _ _ = pure foreignResult
+
+-- | Allocation and settlement factories that accept iterated allocations (by allocating them
+-- through the registry without iteration) and, for every allocation the executors settle with
+-- next-iteration funding, report a next-iteration allocation that still holds the item.
+template IteratingFactory
+  with
+    admin : Party
+    rulesCid : ContractId NftRules
+  where
+    signatory admin
+
+    interface instance AllocationInstructionV2.AllocationFactory for IteratingFactory where
+      view = AllocationInstructionV2.AllocationFactoryView with admin; meta = emptyMetadata
+      allocationFactory_allocateExtraObservers = allocationFactoryV2_privateAsset_allocateExtraObserversDefaultImpl
+      allocationFactory_publicFetchImpl = publicFetchDefaultImpl this
+      allocationFactory_allocateImpl _ arg =
+        exercise (toInterfaceContractId @AllocationInstructionV2.AllocationFactory rulesCid) arg with
+          allocation = arg.allocation with nextIterationFunding = None
+
+    interface instance AllocationV2.SettlementFactory for IteratingFactory where
+      view = AllocationV2.SettlementFactoryView with admin; meta = emptyMetadata
+      settlementFactory_publicFetchImpl = publicFetchDefaultImpl this
+      settlementFactory_settleBatchExtraObservers = settlementFactoryV2_privateAsset_settleBatchExtraObserversDefaultImpl
+      settlementFactory_settleBatchImpl _ arg = do
+        views <- forA arg.allocations \a -> view <$> fetch a.allocationCid
+        result <- exercise (toInterfaceContractId @AllocationV2.SettlementFactory rulesCid) arg with
+          allocations = map (\a -> a with nextIterationFunding = None; extraTransferLegSides = []) arg.allocations
+        outputs <- forA (zip3 arg.allocations views result.allocationSettleResults) \(finalized, allocationView, settled) ->
+          case finalized.nextIterationFunding of
+            None -> pure settled
+            Some _ -> do
+              nextCid <- create NextIterationAllocation with
+                admin
+                parties = accountParties admin allocationView.allocation.authorizer <> arg.settlement.executors
+                allocationView
+              pure settled with
+                output = AllocationV2.AllocationResult_Settled (Some (toInterfaceContractId nextCid))
+        pure result with allocationSettleResults = outputs
+
+iteratingAdapter : Registry -> ContractId IteratingFactory -> Adapter
+iteratingAdapter registry factoryCid = base with
+    allocationFactory = Some \_ -> do
+      disclosure <- iteratingDisclosure
+      rulesD <- rulesDisclosure registry
+      pure AllocationFactoryChoice with
+        factoryCid = toInterfaceContractId factoryCid
+        context = emptyChoiceContext
+        disclosures = [disclosure, rulesD]
+    settlementFactory = Some \choice -> do
+      disclosure <- iteratingDisclosure
+      factory <- settlementFactoryOf registry (map (.allocationCid) choice.allocations)
+      pure factory with
+        factoryCid = toInterfaceContractId factoryCid
+        disclosures = disclosure :: factory.disclosures
+  where
+    base = referenceAdapter "mi" registry "posters" transferable
+    iteratingDisclosure = fromSomeNote "factory disclosure" <$> queryDisclosure registry.admin factoryCid
+
+test_suite_refuses_iterated_settlement_that_keeps_the_item : Script ()
+test_suite_refuses_iterated_settlement_that_keeps_the_item = do
+  registry <- setupRegistry "mi" True
+  factoryCid <- submit registry.admin do
+    createCmd IteratingFactory with admin = registry.admin; rulesCid = registry.rulesCid
+  expectCheckFails "a next-iteration allocation that still holds the delivered item" "still holds the delivered item" $
+    checkIteratedSettlement (iteratingAdapter registry factoryCid)
+
+
+-- Declared revocable, never revoked
+------------------------------------
+
+-- | An adapter that declares its items revocable, so that the registry can take them back, but
+-- supplies no revocation for the suite to test.
+test_suite_refuses_revocable_without_revoke : Script ()
+test_suite_refuses_revocable_without_revoke = do
+  registry <- setupRegistry "mr" True
+  let adapter = (referenceAdapter "mr" registry "posters" transferableRevocable) with revoke = None
+  adapter.expectedNft.revocable === Some True
+  expectFailed adapter "revocation" "supplies no revoke"
+
+
+-- Custody that does not match the declaration
+-----------------------------------------------
+
+-- | The suite's advice on custody, which goes beyond CIP-0133, is for an item declared not revocable
+-- (`revocable = Some False`): its account's parties sign it. For `Some True` and `None` it asks
+-- nothing of them, so the suite passes such an item whether or not its owner signs it. Each case takes the `Nft_PublicFetch` result
+-- of a reference item and changes its declaration and signatories. (`test_suite_recommendations`
+-- runs the check on items signed against their declaration.)
+test_suite_custody_follows_the_declaration : Script ()
+test_suite_custody_follows_the_declaration = do
+  registry <- setupRegistry "mc" True
+  let adapter = referenceAdapter "mc" registry "posters" transferable
+  owner <- allocateParty "mc-owner"
+  holdingCid <- issue adapter owner "1"
+  disclosure <- adapter.holdingDisclosure holdingCid
+  result <- submit (actAs owner <> disclose disclosure) do
+    exerciseCmd (coerceInterfaceContractId @Nft holdingCid) Nft_PublicFetch with actors = [owner]
+  let ownerSigned = result.signatories
+      registrySide = filter (/= owner) ownerSigned
+      declaring revocable signatories = result with
+        nftView = result.nftView with revocable
+        signatories
+      check = checkCustodyResult registry.admin [owner]
+  owner `elem` ownerSigned === True
+  registry.admin `elem` registrySide === True
+  check (declaring (Some False) ownerSigned)
+  expectCheckFails "an item declared not revocable that its owner did not sign" "is signed by its account's party" $
+    check (declaring (Some False) registrySide)
+  forA_ [Some True, None] $ \revocable -> do
+    check (declaring revocable registrySide)
+    check (declaring revocable ownerSigned)
+    expectCheckFails "an item the registry did not sign" "the registry signs every item" $
+      check (declaring revocable [owner])
+  expectCheckFails "an item declared not revocable that the registry did not sign" "the registry signs every item" $
+    check (declaring (Some False) [owner])
+
+
+-- Transfer factories that differ from the reference's
+------------------------------------------------------
+
+-- | What a `VariantFactory` does differently from the reference's transfer factory.
+data Variant
+  = -- Legitimate: transfers work in other steps than the reference's.
+    ReceiverMustAccept
+    -- ^ The sender alone starts a transfer, and it completes only when the receiver accepts.
+  | CompletesAtOnce
+    -- ^ The sender alone moves the item to the receiver, with no acceptance.
+  | BurnRequest
+    -- ^ A burn is a request the registry accepts.
+  | NeedsItemContext
+    -- ^ A transfer needs a choice context that names its instrument.
+  | KeepsSelfTransfer
+    -- ^ A self-transfer of the whole item recreates it.
+    -- Broken:
+  | IgnoresSenderAmount
+    -- ^ As `ReceiverMustAccept`, but it moves the item whatever the amount.
+  | IgnoresSenderDeadline
+    -- ^ As `ReceiverMustAccept`, but it extends a deadline that has passed.
+  | RenamesOnSelfTransfer
+    -- ^ A self-transfer changes the item's content.
+  | MintsForAnyone
+    -- ^ Whoever asks for a transfer from the mint account gets an item.
+  | MovesSoulbound
+    -- ^ Soulbound items move.
+  | ForgetsBurnRequest
+    -- ^ Accepting a burn request does nothing.
+  deriving (Eq, Show)
+
+itemContextKey : Text
+itemContextKey = "example.com/item"
+
+-- | A transfer factory in front of the reference's.
+template VariantFactory
+  with
+    admin : Party
+    operators : [Party]
+    rulesCid : ContractId NftRules
+    variant : Variant
+  where
+    signatory admin, operators
+
+    interface instance V2.TransferFactory for VariantFactory where
+      view = V2.TransferFactoryView with admin; meta = emptyMetadata
+      transferFactory_transferExtraObservers = transferFactoryV2_privateAsset_transferExtraObserversDefaultImpl
+      transferFactory_publicFetchImpl = publicFetchDefaultImpl this
+      transferFactory_transferImpl _ arg = do
+        now <- getTime
+        let transfer = arg.transfer
+            senderParties = accountParties admin transfer.sender
+            reference changed = exercise (toInterfaceContractId @V2.TransferFactory rulesCid) arg with transfer = changed
+            onlySender = assertMsg "actors: exactly the sender's parties" (arg.actors == senderParties)
+            eventLogCid = toInterfaceContractId @TransferEventsV2.EventLog rulesCid
+            completed cid = V2.TransferInstructionResult with
+              output = V2.TransferInstructionResult_Completed [toInterfaceContractId (cid : ContractId NftHolding)]
+              senderChangeCids = []
+              meta = emptyMetadata
+            -- Recreate the item, with the authority the holding's signatories and the actors give.
+            recreate change = do
+              itemCid <- case transfer.inputHoldingCids of
+                [cid] -> pure (coerceContractId cid : ContractId NftHolding)
+                _ -> abort "transfer.inputHoldingCids: must name one holding"
+              item <- fetch itemCid
+              assertMsg "actors: must include the sender's parties" (all (`elem` arg.actors) senderParties)
+              assertMsg "the item is locked" (isNone item.holding.lock)
+              assertMsg "the holding is not the sender's item"
+                (item.holding.account == transfer.sender && item.holding.instrumentId == transfer.instrumentId)
+              archive itemCid
+              newCid <- create item with holding = change item.holding
+              if transfer.sender == transfer.receiver
+                then logMergeSplit eventLogCid admin transfer.sender transfer.inputHoldingCids "self-transfer" [toInterfaceContractId newCid]
+                else logTransfer eventLogCid transfer [] [toInterfaceContractId newCid]
+              pure (completed newCid)
+            wholeSelfTransfer =
+              transfer.sender == transfer.receiver && transfer.amount == 1.0 && length transfer.inputHoldingCids == 1
+        case variant of
+          ReceiverMustAccept -> onlySender >> reference transfer
+          IgnoresSenderAmount -> onlySender >> reference transfer with amount = 1.0
+          IgnoresSenderDeadline -> onlySender >>
+            reference if transfer.executeBefore <= now then transfer with executeBefore = now `addRelTime` days 1 else transfer
+          CompletesAtOnce | arg.actors == senderParties, transfer.amount == 1.0, transfer.sender /= transfer.receiver
+                          , transfer.receiver /= burnAccount, length transfer.inputHoldingCids == 1
+                          , transfer.requestedAt <= now, now < transfer.executeBefore ->
+            recreate (\holding -> holding with account = transfer.receiver)
+          KeepsSelfTransfer | wholeSelfTransfer -> recreate identity
+          RenamesOnSelfTransfer | wholeSelfTransfer -> recreate (\holding -> holding with meta = posterMeta "renamed")
+          MovesSoulbound | transfer.receiver /= burnAccount ->
+            recreate (\holding -> holding with account = transfer.receiver)
+          NeedsItemContext -> do
+            assertMsg "the choice context does not name the transfer's instrument" $
+              TextMap.lookup itemContextKey arg.extraArgs.context.values == Some (AV_Text transfer.instrumentId.id)
+            reference transfer
+          MintsForAnyone | transfer.sender == mintAccount -> do
+            cid <- create NftHolding with
+              admin
+              operators
+              holding = V2.HoldingView with
+                account = transfer.receiver
+                instrumentId = transfer.instrumentId
+                amount = 1.0
+                lock = None
+                meta = posterMeta "copy"
+              nft = transferableRevocable
+            logMint eventLogCid transfer.receiver 1.0 transfer.instrumentId emptyMetadata [toInterfaceContractId cid]
+            pure (completed cid)
+          _ | variant `elem` [BurnRequest, ForgetsBurnRequest], transfer.receiver == burnAccount -> do
+            requestCid <- create PendingBurn with admin; rulesCid; transfer; ignored = variant == ForgetsBurnRequest
+            pure V2.TransferInstructionResult with
+              output = V2.TransferInstructionResult_Pending (toInterfaceContractId requestCid)
+              senderChangeCids = []
+              meta = emptyMetadata
+          _ -> reference transfer
+
+-- | An owner's request to burn an item, which the registry accepts.
+template PendingBurn
+  with
+    admin : Party
+    rulesCid : ContractId NftRules
+    transfer : V2.Transfer
+    ignored : Bool
+      -- ^ Whether accepting it does nothing.
+  where
+    signatory admin, accountParties admin transfer.sender
+
+    interface instance V2.TransferInstruction for PendingBurn where
+      view = V2.TransferInstructionView with
+        originalInstructionCid = None
+        transfer
+        expiresAt = Some transfer.executeBefore
+        availableActions = Map.fromList [(V2.TIA_Accept, [[admin]])]
+        meta = emptyMetadata
+      transferInstruction_acceptExtraObservers _ = []
+      transferInstruction_rejectExtraObservers _ = []
+      transferInstruction_withdrawExtraObservers _ = []
+      transferInstruction_acceptImpl self arg = do
+        assertMsg "actors: the registry accepts a burn request" (arg.actors == [admin])
+        archive self
+        if ignored
+          then pure V2.TransferInstructionResult with
+            output = V2.TransferInstructionResult_Completed []
+            senderChangeCids = []
+            meta = emptyMetadata
+          else exercise (toInterfaceContractId @V2.TransferFactory rulesCid) V2.TransferFactory_Transfer with
+            transfer; actors = accountParties admin transfer.sender; extraArgs = arg.extraArgs
+      transferInstruction_rejectImpl _ _ = abort "not supported"
+      transferInstruction_withdrawImpl _ _ = abort "not supported"
+
+-- | The adapter, with its transfer factory replaced by the variant. Its context names the
+-- instrument of the transfer it is asked for.
+withVariant : Registry -> Variant -> Adapter -> Script Adapter
+withVariant registry variant base = do
+  factoryCid <- submit (actAs (registry.admin :: registry.operators)) do
+    createCmd VariantFactory with
+      admin = registry.admin; operators = registry.operators; rulesCid = registry.rulesCid; variant
+  pure base with
+    transferFactory = Some \choice -> do
+      factory <- factoryOf registry
+      disclosure <- fromSomeNote "factory disclosure" <$> queryDisclosure registry.admin factoryCid
+      pure factory with
+        factoryCid = toInterfaceContractId factoryCid
+        disclosures = disclosure :: factory.disclosures
+        context = ChoiceContext with
+          values = TextMap.fromList [(itemContextKey, AV_Text choice.transfer.instrumentId.id)]
+
+-- | A registry that completes transfers only when the receiver accepts conforms, with a warning
+-- that it does not support single-step transfers, also under enforced uniqueness.
+test_suite_accepts_receiver_acceptance_only : Script ()
+test_suite_accepts_receiver_acceptance_only = do
+  registry <- setupRegistry "vr" True
+  adapter <- withVariant registry ReceiverMustAccept (referenceAdapter "vr" registry "domains" enforced)
+  expectConforms ["single-step transfer"] adapter
+  policy <- withVariant registry ReceiverMustAccept (referenceAdapter "vr" registry "posters" transferable)
+  expectWarned policy "single-step transfer" "the sender and the receiver together is refused"
+
+-- | A registry whose transfers complete at once, on the sender's word, conforms.
+test_suite_accepts_transfers_that_complete_at_once : Script ()
+test_suite_accepts_transfers_that_complete_at_once = do
+  registry <- setupRegistry "vc" True
+  adapter <- withVariant registry CompletesAtOnce (referenceAdapter "vc" registry "posters" transferableRevocable)
+  expectConforms [] adapter
+  -- Without allocations such a registry locks no item, so there is nothing to test: the check is
+  -- skipped, not passed.
+  outcome <- resultOf (withOtherIds "-unallocated" adapter with allocationFactory = None) "content change of a locked item"
+  outcome === Skipped "the registry has no allocations and locks no item for a transfer"
+
+-- | A registry whose burns are requests it accepts conforms, also under enforced uniqueness.
+test_suite_accepts_burn_requests : Script ()
+test_suite_accepts_burn_requests = do
+  registry <- setupRegistry "vb" True
+  expectConforms [] =<< withVariant registry BurnRequest (referenceAdapter "vb" registry "domains" enforced)
+
+-- | A registry whose choice context depends on the instrument conforms: the adapter sees the
+-- transfer it serves the context for.
+test_suite_accepts_context_per_item : Script ()
+test_suite_accepts_context_per_item = do
+  registry <- setupRegistry "vi" True
+  expectConforms [] =<< withVariant registry NeedsItemContext (referenceAdapter "vi" registry "posters" transferable)
+
+-- | A registry that recreates an item on a self-transfer of the whole item conforms, with a warning.
+test_suite_accepts_whole_self_transfer : Script ()
+test_suite_accepts_whole_self_transfer = do
+  registry <- setupRegistry "vs" True
+  adapter <- withVariant registry KeepsSelfTransfer (referenceAdapter "vs" registry "posters" transferable)
+  expectConforms ["self-transfer"] adapter
+  expectWarned adapter "self-transfer" "a transfer to its sender of the whole item"
+
+-- | The reference takes settlements with two executors and committed allocations, so the checks of
+-- them are not skipped.
+test_suite_tests_reference_allocations : Script ()
+test_suite_tests_reference_allocations = do
+  registry <- setupRegistry "va" True
+  let adapter = referenceAdapter "va" registry "posters" transferable
+  resultOf adapter "joint executors" >>= (=== Passed)
+  resultOf adapter "committed allocation" >>= (=== Passed)
+
+-- | Each broken transfer factory fails the check of the rule it breaks.
+test_suite_refuses_broken_transfer_factories : Script ()
+test_suite_refuses_broken_transfer_factories = do
+  let refuses label variant nft check expected = do
+        registry <- setupRegistry label True
+        let collection = if nft.mode == NftMode_Soulbound then "licences" else "posters"
+        adapter <- withVariant registry variant (referenceAdapter label registry collection nft)
+        expectFailed adapter check expected
+  refuses "ba" IgnoresSenderAmount transferable "whole items" "a transfer of amount 0.5, by its sender"
+  refuses "bd" IgnoresSenderDeadline transferable "transfer" "a transfer whose executeBefore has passed, by its sender"
+  refuses "bs" RenamesOnSelfTransfer transferable "no split or merge" "meta: must not change"
+  refuses "bm" MintsForAnyone transferableRevocable "mint through the transfer factory"
+    "leaves 2 active holdings of cip-133/id:nft/posters/factory-mint-1"
+  refuses "bq" ForgetsBurnRequest transferable "burn" "no event has a leg of 1.0 to the burn account"
+  refuses "bb" MovesSoulbound soulbound "soulbound transfer" "soulbound: transfer by the owner: the submission succeeded"
+
+
+-- Adapters that make a refusal prove nothing
+---------------------------------------------
+
+-- | An adapter that forgets a factory's disclosure: every use of the factory is refused, whatever
+-- the registry does. Here the registry moves soulbound items, and the soulbound checks must not
+-- take the refusals as proof that it does not.
+test_suite_refuses_unreachable_factories : Script ()
+test_suite_refuses_unreachable_factories = do
+  registry <- setupRegistry "mu" False
+  base <- withVariant registry MovesSoulbound (referenceAdapter "mu" registry "licences" soulbound)
+  let undisclosed = base with
+        transferFactory = Some \_ -> do
+          factory <- factoryOf registry
+          pure factory with disclosures = []
+        allocationFactory = Some \choice -> do
+          factory <- fromSomeNote "allocation factory" base.allocationFactory choice
+          pure factory with disclosures = []
+  expectFailed undisclosed "soulbound transfer" "cannot fetch the transfer factory with the adapter's disclosures"
+  expectFailed undisclosed "soulbound allocation" "cannot fetch the allocation factory with the adapter's disclosures"
+  expectFailed undisclosed "mint through the transfer factory" "cannot fetch the transfer factory with the adapter's disclosures"
+
+-- | An adapter whose decoder recognises no holding, or misreports one, would hide holdings that a
+-- transaction creates and archives.
+test_suite_refuses_wrong_decoder : Script ()
+test_suite_refuses_wrong_decoder = do
+  registry <- setupRegistry "md" True
+  let adapter = referenceAdapter "md" registry "posters" transferable
+  expectFailed (adapter with createdHolding = const None) "mint offer" "createdHolding does not recognise holding"
+  let misreport created = do
+        (cid, holding) <- adapter.createdHolding created
+        pure (cid, holding with amount = 2.0)
+  expectFailed (withOtherIds "-misreported" adapter with createdHolding = misreport) "mint offer" "differently from its Holding view"
+
+
+-- Loose items
+--------------
+
+-- | An item signed by its registry alone, whatever it declares, whose registry can do anything to
+-- it. It is its own event log.
+template LooseItem
+  with
+    admin : Party
+    holding : V2.HoldingView
+    nft : NftView
+  where
+    signatory admin
+    observer accountParties admin holding.account
+
+    interface instance V2.Holding for LooseItem where
+      view = holding
+
+    interface instance Nft for LooseItem where
+      view = nft
+
+    interface instance TransferEventsV2.EventLog for LooseItem where
+      view = TransferEventsV2.EventLogView with admin; meta = emptyMetadata
+      eventLog_holdingsChangeImpl = eventLog_holdingsChangeDefaultImpl admin
+
+    nonconsuming choice LooseItem_RevokeSilently : ()
+      controller admin
+      do
+        logBurn (toInterfaceContractId self) holding.account 1.0 holding.instrumentId emptyMetadata [toInterfaceContractId self]
+        archive self
+
+    nonconsuming choice LooseItem_Update : ContractId LooseItem
+      with
+        newMeta : Metadata
+        newNft : NftView
+      controller admin
+      do
+        newCid <- create this with nft = newNft; holding = holding with meta = newMeta
+        logNftContentChange (toInterfaceContractId self) admin holding.account
+          (toInterfaceContractId self) (toInterfaceContractId newCid) "new content"
+        archive self
+        pure newCid
+
+-- | A mint offer of a `LooseItem`.
+template LooseOffer
+  with
+    admin : Party
+    transfer : V2.Transfer
+    nft : NftView
+  where
+    signatory admin
+    observer accountParties admin transfer.receiver
+
+    interface instance V2.TransferInstruction for LooseOffer where
+      view = V2.TransferInstructionView with
+        originalInstructionCid = None
+        transfer
+        expiresAt = Some transfer.executeBefore
+        availableActions = Map.fromList
+          [ (V2.TIA_Accept, [accountParties admin transfer.receiver])
+          , (V2.TIA_Reject, [accountParties admin transfer.receiver])
+          , (V2.TIA_Withdraw, [[admin]])
+          ]
+        meta = emptyMetadata
+      transferInstruction_acceptExtraObservers _ = []
+      transferInstruction_rejectExtraObservers _ = []
+      transferInstruction_withdrawExtraObservers _ = []
+      transferInstruction_acceptImpl self arg = do
+        assertMsg "actors: the receiver's parties" (arg.actors == accountParties admin transfer.receiver)
+        now <- getTime
+        assertMsg "the offer has expired" (now < transfer.executeBefore)
+        archive self
+        itemCid <- create LooseItem with
+          admin
+          holding = V2.HoldingView with
+            account = transfer.receiver
+            instrumentId = transfer.instrumentId
+            amount = 1.0
+            lock = None
+            meta = posterMeta "loose"
+          nft
+        logMint (toInterfaceContractId itemCid) transfer.receiver 1.0 transfer.instrumentId emptyMetadata
+          [toInterfaceContractId itemCid]
+        pure V2.TransferInstructionResult with
+          output = V2.TransferInstructionResult_Completed [toInterfaceContractId itemCid]
+          senderChangeCids = []
+          meta = emptyMetadata
+      transferInstruction_rejectImpl self arg = do
+        assertMsg "actors: the receiver's parties" (arg.actors == accountParties admin transfer.receiver)
+        archive self
+        pure V2.TransferInstructionResult with
+          output = V2.TransferInstructionResult_Failed; senderChangeCids = []; meta = emptyMetadata
+      transferInstruction_withdrawImpl self arg = do
+        assertMsg "actors: the registry" (arg.actors == [admin])
+        archive self
+        pure V2.TransferInstructionResult with
+          output = V2.TransferInstructionResult_Failed; senderChangeCids = []; meta = emptyMetadata
+
+looseAdapter : Party -> NftView -> Adapter
+looseAdapter admin nft = minimalAdapter "loose" admin nft offerMint disclosure decode
+  where
+    offerMint receiver tokenId = do
+      now <- getTime
+      pure Submission with
+        submitters = [admin]
+        disclosures = []
+        commands = toInterfaceContractId <$> createCmd LooseOffer with
+          admin
+          nft
+          transfer = V2.Transfer with
+            sender = mintAccount
+            receiver
+            amount = 1.0
+            instrumentId = nftInstrumentId admin "loose" tokenId
+            requestedAt = now
+            executeBefore = now `addRelTime` days 1
+            inputHoldingCids = []
+            meta = emptyMetadata
+    disclosure cid = fromSomeNote "holding disclosure" <$> queryDisclosure admin (fromInterfaceContractId @LooseItem cid)
+    decode created = do
+      cid <- fromAnyContractId @LooseItem created.contractId
+      item <- fromAnyTemplate @LooseItem created.argument
+      pure (toInterfaceContractId cid, item.holding)
+
+-- | What the suite recommends and the CIP does not require is a warning, and a failure for a strict
+-- adapter: the owner's signature on an item declared not revocable, and the reason of a revocation.
+test_suite_recommendations : Script ()
+test_suite_recommendations = do
+  admin <- allocateParty "loose-registry"
+  let permanent = looseAdapter admin soulboundPermanent
+  expectConforms ["custody"] permanent
+  expectWarned permanent "custody" "is signed by its account's party"
+  admin <- allocateParty "loose-registry"
+  let silent = (looseAdapter admin soulbound) with
+        revoke = Some \cid _ -> pure Submission with
+          submitters = [admin]
+          disclosures = []
+          commands = exerciseCmd (fromInterfaceContractId @LooseItem cid) LooseItem_RevokeSilently
+  expectConforms ["revocation reason"] silent
+  expectWarned silent "revocation reason" "no event carries the reason"
+
+-- | A content change that also changes what the item declares.
+test_suite_refuses_content_change_of_the_declaration : Script ()
+test_suite_refuses_content_change_of_the_declaration = do
+  admin <- allocateParty "loose-registry"
+  let updating newNft = (looseAdapter admin soulbound) with
+        updateContent = Some \cid newMeta -> pure Submission with
+          submitters = [admin]
+          disclosures = []
+          commands = toInterfaceContractId <$>
+            exerciseCmd (fromInterfaceContractId @LooseItem cid) LooseItem_Update with newMeta; newNft
+  expectFailed (updating soulbound with revocable = Some False) "content change" "revocable: must not change"
+  expectFailed (withOtherIds "-2" (updating soulbound with supersedes = Some (nftInstrumentId admin "loose" "other")))
+    "content change" "supersedes: must not change"
+  Passed <- resultOf (withOtherIds "-3" (updating soulbound)) "content change"
+  pure ()
+
+
+-- The report
+-------------
+
+-- | `runConformance` runs every check, also after one fails, and its failure names every failed
+-- check, the warnings, and the checks it skipped with the reason.
+test_run_reports_every_failure_and_skip : Script ()
+test_run_reports_every_failure_and_skip = do
+  registry <- setupRegistry "mz" True
+  base <- withVariant registry ReceiverMustAccept (referenceAdapter "mz" registry "posters" transferable)
+  let broken = base with
+        expectedNft = transferable with uniqueness = None
+        settlementFactory = None
+        updateContent = None
+        strict = False
+  results <- conformanceReport broken
+  failedChecks results ===
+    [ "mint offer", "V1 mint offer", "allocation swap", "allocation actors", "joint executors"
+    , "allocation deadline", "one-sided settlement" ]
+  warnedChecks results === ["single-step transfer"]
+  skippedChecks results ===
+    [ "soulbound transfer", "soulbound allocation", "revocation", "revocation reason", "content change"
+    , "content change of a locked item", "enforced uniqueness", "enforced uniqueness after a transfer"
+    , "enforced uniqueness after a burn", "enforced uniqueness after a revocation" ]
+  outcome <- tryFailureStatus (runConformance (withOtherIds "-again" broken))
+  case outcome of
+    Right () -> fail "runConformance passed a registry with failed checks"
+    Left failure -> do
+      let found = T.splitOn "\n" failure.message
+      forA_
+        [ "FAILED mint offer (CIP-0133 sections 3, 4, 6 and 7): issued holding: the Nft view"
+        , "FAILED allocation swap (CIP-0133 sections 4, 5 and 7): allocations need a settlement factory"
+        , "WARNING single-step transfer"
+        , "SKIPPED revocation (CIP-0133 sections 5 and 6): the adapter supplies no revoke"
+        ] $ \expected ->
+          assertMsg ("the failure has no line " <> show expected <> ": " <> failure.message) $
+            any (expected `T.isPrefixOf`) found

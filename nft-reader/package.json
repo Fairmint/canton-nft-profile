@@ -1,0 +1,38 @@
+{
+  "name": "@fairmint/canton-nft-profile-reader",
+  "version": "0.0.1",
+  "private": true,
+  "description": "Reads Canton NFT Profile (CIP-0133) items from the Ledger JSON API, for wallets, indexers and venues. No dependencies.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Fairmint/canton-nft-profile.git",
+    "directory": "nft-reader"
+  },
+  "license": "Apache-2.0",
+  "sideEffects": false,
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "NOTICE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepack": "npm run build",
+    "test": "node --test 'test/**/*.test.ts'",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.2",
+    "typescript": "6.0.3"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  }
+}

@@ -1,0 +1,196 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- | A worked example of the conformance suite: a small registry of soulbound membership cards, its
+-- `Adapter`, and the test that runs the suite against it. Read it from top to bottom.
+--
+-- The registry issues a card as a mint offer the member accepts, and can revoke it. It has no
+-- transfer factory, no allocations, no burns and no V1 interfaces, so the suite skips the checks of
+-- those parts and says so. The example shows the least a registry needs, not a design to copy: it
+-- keeps no record of the ids it issued and has no operator signatory, which CIP-0133 recommends.
+module NftConformance.ExampleAdapter where
+
+import DA.Assert (assertWithinDeadline, (===))
+import DA.Map qualified as Map
+import DA.Optional (fromSomeNote)
+import DA.TextMap qualified as TextMap
+import DA.Time (addRelTime, days)
+
+import Daml.Script
+
+import Splice.Api.Token.MetadataV1
+import Splice.Api.Token.HoldingV2 qualified as V2
+import Splice.Api.Token.TransferInstructionV2 qualified as V2
+import Splice.Api.Token.TransferEventsV2 qualified as TransferEventsV2
+import Splice.Api.Token.NonFungible.V1
+import Splice.TokenStandard.Utils (accountParties, eventLog_holdingsChangeDefaultImpl, logMint, mintAccount)
+
+import Nft.Profile.Conformance
+import Nft.Profile.Utils
+
+
+-- The registry's templates
+---------------------------
+
+-- | A membership card: one holding of `1.0` that is also an `Nft`. The registry signs it alone, so
+-- it can revoke it; the member sees it.
+template Card
+  with
+    registry : Party
+    holding : V2.HoldingView
+  where
+    signatory registry
+    observer accountParties registry holding.account
+    -- `nftHoldingProblems` covers the amount, the owner, the form of the id and the metadata keys.
+    ensure holding.instrumentId.admin == registry && null (nftHoldingProblems holding)
+
+    interface instance V2.Holding for Card where
+      view = holding
+
+    interface instance Nft for Card where
+      view = cardView
+
+    -- The card is its own event log, so the registry needs no other contract to report changes.
+    interface instance TransferEventsV2.EventLog for Card where
+      view = TransferEventsV2.EventLogView with admin = registry; meta = emptyMetadata
+      eventLog_holdingsChangeImpl = eventLog_holdingsChangeDefaultImpl registry
+
+    nonconsuming choice Card_Revoke : ()
+      with
+        reason : Text
+      controller registry
+      do
+        logNftRevoke (toInterfaceContractId self) (toInterfaceContractId self) holding reason
+        archive self
+
+-- | The `Nft` view of every card.
+cardView : NftView
+cardView = NftView with
+  mode = NftMode_Soulbound
+  uniqueness = Some NftUniqueness_Policy
+  revocable = Some True
+  supersedes = None
+
+-- | An offered card: a CIP-0112 transfer instruction from the mint account. The member accepts or
+-- rejects it, and the registry can withdraw it.
+template CardOffer
+  with
+    registry : Party
+    transfer : V2.Transfer
+    content : Metadata
+      -- ^ The `meta` of the card.
+  where
+    signatory registry
+    observer member this
+    ensure transfer.sender == mintAccount && null (nftHoldingProblems (offeredCard this))
+
+    interface instance V2.TransferInstruction for CardOffer where
+      view = V2.TransferInstructionView with
+        originalInstructionCid = None
+        transfer
+        expiresAt = Some transfer.executeBefore
+        availableActions = Map.fromList
+          [(V2.TIA_Accept, [member this]), (V2.TIA_Reject, [member this]), (V2.TIA_Withdraw, [[registry]])]
+        meta = emptyMetadata
+      transferInstruction_acceptExtraObservers _ = []
+      transferInstruction_rejectExtraObservers _ = []
+      transferInstruction_withdrawExtraObservers _ = []
+      transferInstruction_acceptImpl self arg = do
+        endOffer self arg.actors (member this)
+        assertWithinDeadline "the offer" transfer.executeBefore
+        cardCid <- create Card with registry; holding = offeredCard this
+        logMint (toInterfaceContractId cardCid) transfer.receiver 1.0 transfer.instrumentId emptyMetadata
+          [toInterfaceContractId cardCid]
+        pure (result (V2.TransferInstructionResult_Completed [toInterfaceContractId cardCid]))
+      transferInstruction_rejectImpl self arg = do
+        endOffer self arg.actors (member this)
+        pure (result V2.TransferInstructionResult_Failed)
+      transferInstruction_withdrawImpl self arg = do
+        endOffer self arg.actors [registry]
+        pure (result V2.TransferInstructionResult_Failed)
+
+member : CardOffer -> [Party]
+member offer = accountParties offer.registry offer.transfer.receiver
+
+offeredCard : CardOffer -> V2.HoldingView
+offeredCard offer = V2.HoldingView with
+  account = offer.transfer.receiver
+  instrumentId = offer.transfer.instrumentId
+  amount = offer.transfer.amount
+  lock = None
+  meta = offer.content
+
+-- | Every action checks who acts and archives the offer.
+endOffer : ContractId V2.TransferInstruction -> [Party] -> [Party] -> Update ()
+endOffer self actors expected = do
+  assertMsg "actors: not the parties of this action" (actors == expected)
+  archive self
+
+result : V2.TransferInstructionResult_Output -> V2.TransferInstructionResult
+result output = V2.TransferInstructionResult with output; senderChangeCids = []; meta = emptyMetadata
+
+
+-- The adapter
+--------------
+
+-- | `minimalAdapter` takes what every implementation must say: a name for the test parties, the
+-- registry, the `Nft` view of the items, how to offer one, how to disclose a holding, and how to
+-- recognise one in a transaction. The cards can be revoked, so the record update adds `revoke`.
+cardAdapter : Party -> Adapter
+cardAdapter registry = minimal with
+    revoke = Some \holdingCid reason -> pure Submission with
+      submitters = [registry]
+      disclosures = []
+      commands = exerciseCmd (fromInterfaceContractId @Card holdingCid) Card_Revoke with reason
+  where
+    minimal = minimalAdapter "cards" registry cardView offerCard discloseCard decodeCard
+
+    offerCard account tokenId = do
+      now <- getTime
+      pure Submission with
+        submitters = [registry]
+        disclosures = []
+        commands = toInterfaceContractId <$> createCmd CardOffer with
+          registry
+          transfer = V2.Transfer with
+            sender = mintAccount
+            receiver = account
+            amount = 1.0
+            instrumentId = nftInstrumentId registry "members" tokenId
+            requestedAt = now
+            executeBefore = now `addRelTime` days 7
+            inputHoldingCids = []
+            meta = emptyMetadata
+          content = Metadata with values = TextMap.fromList [(nftNameKey, "Membership " <> tokenId)]
+
+    discloseCard holdingCid =
+      fromSomeNote "the card's disclosure" <$> queryDisclosure registry (fromInterfaceContractId @Card holdingCid)
+
+    decodeCard created = do
+      cardCid <- fromAnyContractId @Card created.contractId
+      card <- fromAnyTemplate @Card created.argument
+      pure (toInterfaceContractId cardCid, card.holding)
+
+
+-- The tests
+------------
+
+-- | The cards conform. This one line is all an implementation needs.
+test_example_conformance : Script ()
+test_example_conformance = do
+  registry <- allocateParty "cards-registry"
+  runConformance (cardAdapter registry)
+
+-- | What the green run covered: these six checks passed, and the suite skipped every other one,
+-- because a card has nothing for it to check. Pinning the list makes a check that stops running
+-- visible. Each line of the report gives the reason.
+test_example_report : Script ()
+test_example_report = do
+  registry <- allocateParty "cards-registry"
+  results <- conformanceReport (cardAdapter registry)
+  passedChecks results ===
+    ["mint offer", "instruction actors", "co-actors", "public fetch", "revocation", "revocation reason"]
+  failedChecks results === []
+  warnedChecks results === []
+  length (skippedChecks results) === length results - 6
+  [ renderResult line | line <- results, line.name == "burn" ] ===
+    ["SKIPPED burn (CIP-0133 sections 4 and 5): the adapter declares burnsAccepted = False"]

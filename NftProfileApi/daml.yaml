@@ -1,0 +1,16 @@
+sdk-version: 3.4.10
+# The `Nft` interface of CIP-0133, "Canton NFT Profile on Token Standard V2", section 8. The
+# CIP proposes it ship with the Splice token-standard packages as
+# `splice-api-token-non-fungible-v1`; until Splice publishes it, this package carries a
+# `fairmint-placeholder-` prefix so it can never clash with the upstream package on a
+# participant. Module names are already the upstream ones. The draft-CIP wording in the module
+# comments stays: it is in the DAR, whose bytes must not change.
+name: fairmint-placeholder-splice-api-token-non-fungible-v1
+source: daml
+version: 0.0.1
+dependencies:
+  - daml-prim
+  - daml-stdlib
+data-dependencies:
+  - ../libs/splice/daml/dars/splice-api-token-metadata-v1-1.0.0.dar
+  - ../libs/splice/daml/dars/splice-api-token-holding-v2-1.0.0.dar

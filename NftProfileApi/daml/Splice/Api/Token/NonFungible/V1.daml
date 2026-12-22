@@ -1,0 +1,70 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- | The `Nft` interface of the Canton NFT Profile on Token Standard V2 (draft
+-- CIP, section 8).
+--
+-- A conforming NFT is a CIP-0112 `Holding` with `amount = 1.0`, one instrument
+-- per item, whose template also implements `Nft`. Identity, owner and content
+-- stay in the `HoldingView` (`instrumentId`, `account.owner` and `meta`); the
+-- `Nft` view carries only what `Holding` does not.
+module Splice.Api.Token.NonFungible.V1 where
+
+import Splice.Api.Token.HoldingV2 (Holding, HoldingView, InstrumentId)
+
+-- | Whether the holder may move the item. Fixed for the life of the item.
+data NftMode
+  = NftMode_Transferable
+    -- ^ The holder may move the item through the CIP-0112 transfer and
+    -- allocation flows.
+  | NftMode_Soulbound
+    -- ^ The holder cannot transfer or allocate the item. Only a mint from, or a
+    -- burn to, the CIP-0112 special accounts the registry accepts succeeds.
+  deriving (Eq, Show)
+
+-- | How the registry upholds that an instrument has at most one active holding.
+data NftUniqueness
+  = NftUniqueness_Enforced
+    -- ^ Issuance fails on-ledger if the instrument already has an active
+    -- holding.
+  | NftUniqueness_Policy
+    -- ^ The check is an off-ledger registry undertaking.
+  deriving (Eq, Show)
+
+-- | View of an `Nft`. `uniqueness`, `revocable` and `supersedes` state what
+-- the registry undertakes; they are not ledger proof.
+data NftView = NftView with
+    mode       : NftMode
+      -- ^ Transferable or soulbound.
+    uniqueness : Optional NftUniqueness
+      -- ^ `None` makes no claim.
+    revocable  : Optional Bool
+      -- ^ Whether the registry can burn the item without the owner's
+      -- authority. `None` makes no claim.
+    supersedes : Optional InstrumentId
+      -- ^ The instrument this item replaces, if any. It names the instrument,
+      -- not one past holding.
+  deriving (Eq, Show)
+
+-- | What `Nft_PublicFetch` returns, computed by the ledger from the contract.
+data Nft_PublicFetchResult = Nft_PublicFetchResult with
+    holdingView : HoldingView
+    nftView     : NftView
+    signatories : [Party]
+  deriving (Eq, Show)
+
+interface Nft requires Holding where
+  viewtype NftView
+
+  nonconsuming choice Nft_PublicFetch : Nft_PublicFetchResult
+    -- ^ Read the item. Any party may call it on a disclosed contract.
+    --
+    -- "Public" means that any party the contract is disclosed to may call it;
+    -- it does not make the item public. The body is defined here, so the
+    -- result comes from the ledger and the template's views.
+    with
+      actors : [Party]
+    controller actors
+    do pure Nft_PublicFetchResult with
+         holdingView = view (toInterface @Holding this)
+         nftView = view this
+         signatories = signatory this

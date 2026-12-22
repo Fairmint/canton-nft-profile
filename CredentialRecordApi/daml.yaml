@@ -1,0 +1,15 @@
+sdk-version: 3.4.10
+# The `Credential` interface of the draft Credentials Standard CIP (canton-foundation/cips#204,
+# section "Credential Record API"), vendored from canton-network/splice at commit d56fd58 of
+# branch meiersi/std/credential-registry (module `Splice.Api.Credential.RecordV1`, upstream
+# package `splice-api-credential-record-v1` 1.0.0, unreleased). Until Splice releases that
+# package, this copy carries a `fairmint-placeholder-` prefix so it can never clash with the
+# upstream package on a participant; a package upgrade then adds the released instance.
+name: fairmint-placeholder-splice-api-credential-record-v1
+source: daml
+version: 0.0.1
+dependencies:
+  - daml-prim
+  - daml-stdlib
+data-dependencies:
+  - ../libs/splice/daml/dars/splice-api-token-metadata-v1-1.0.0.dar

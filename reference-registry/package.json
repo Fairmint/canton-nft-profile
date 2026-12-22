@@ -1,0 +1,24 @@
+{
+  "name": "nft-profile-reference-registry",
+  "version": "0.0.1",
+  "private": true,
+  "description": "Reference off-ledger registry API (Splice token standard, CIP-0056 and CIP-0112) for the NftProfileReference-v01 Daml package.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "evidence": "node src/evidence/cli.ts run",
+    "evidence:plan": "node src/evidence/cli.ts plan",
+    "evidence:verify": "node src/evidence/cli.ts verify",
+    "start": "exec node src/main.ts",
+    "test": "node --test 'test/**/*.test.ts'",
+    "test:localnet": "node --test test/localnet.integration.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.2",
+    "typescript": "6.0.3"
+  },
+  "engines": {
+    "node": ">=24"
+  }
+}

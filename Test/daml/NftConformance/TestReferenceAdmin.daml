@@ -1,0 +1,591 @@
+-- | What the registry's administration does in the reference implementation: setting up a registry
+-- with independent operators, declaring collections, offering items in batches, and replacing the
+-- operators or the burn policy of a running registry.
+module NftConformance.TestReferenceAdmin where
+
+import DA.Assert ((===))
+import DA.Foldable (forA_)
+import DA.Map qualified as Map
+import DA.Optional (fromSome, fromSomeNote, isSome)
+import DA.Set qualified as Set
+import DA.List (sort)
+import DA.TextMap qualified as TextMap
+import DA.Time (addRelTime, days)
+
+import Daml.Script
+
+import Splice.Api.Token.MetadataV1
+import Splice.Api.Token.HoldingV2 qualified as V2
+import Splice.Api.Token.AllocationV2 qualified as AllocationV2
+import Splice.Api.Token.NonFungible.V1
+import Splice.Api.Token.TransferInstructionV2 qualified as V2
+import Splice.TokenStandard.Utils (basicAccount, burnAccount, mintAccount, nonIteratedAllocation, reasonFromMeta, receiverSide, senderSide)
+
+import Nft.Profile.Utils
+import Nft.Profile.Reference
+import Nft.Profile.Conformance
+import NftConformance.TestReference
+
+
+-- Helpers
+----------
+
+-- | A submission with no disclosed contracts.
+by : [Party] -> Commands a -> Submission a
+by submitters commands = Submission with submitters; disclosures = []; commands
+
+itemIn : Registry -> Text -> Text -> NftView -> NftItem
+itemIn registry collectionId tokenId nft =
+  NftItem (nftInstrumentId registry.admin collectionId tokenId) (posterMeta tokenId) nft
+
+-- | The commands of a batch of mint offers, valid for a day.
+offerBatch
+  : Registry -> [NftMintOffer] -> [(Text, ContractId NftCollection)]
+  -> Script (Submission NftRules_OfferMintsResult)
+offerBatch registry offers collectionCids = do
+  now <- getTime
+  pure $ by [registry.admin] $ exerciseCmd registry.rulesCid NftRules_OfferMints with
+    offers
+    collectionCids = TextMap.fromList collectionCids
+    requestedAt = now
+    executeBefore = now `addRelTime` days 1
+    reason = "batch"
+
+asItem : ContractId V2.Holding -> ContractId NftHolding
+asItem = coerceContractId
+
+replaceHoldingOperators : Registry -> [Party] -> ContractId V2.Holding -> Commands (ContractId NftHolding)
+replaceHoldingOperators registry newOperators holdingCid =
+  exerciseCmd (asItem holdingCid) NftHolding_ReplaceOperators with
+    newOperators
+    rulesCid = registry.rulesCid
+
+-- | Replace a registry's operators in its rules, with everyone's authority.
+updateOperators : Registry -> [Party] -> Script Registry
+updateOperators registry newOperators = do
+  rulesCid <- submit (actAs (registry.admin :: registry.operators <> newOperators)) do
+    exerciseCmd registry.rulesCid NftRules_UpdateSettings with
+      newOperators
+      newBurnsAccepted = registry.burnsAccepted
+  pure registry with rulesCid; operators = newOperators
+
+
+-- Setting up a registry
+------------------------
+
+-- | Independent operators approve one by one, each in a submission of its own. The last approval
+-- creates the rules and the record of the enforced collection, and the registry then passes the
+-- conformance suite.
+test_rules_proposal : Script ()
+test_rules_proposal = do
+  admin <- allocateParty "ap-registry"
+  op1 <- allocateParty "ap-operator-1"
+  op2 <- allocateParty "ap-operator-2"
+  outsider <- allocateParty "ap-outsider"
+  let proposal = NftRulesProposal with
+        admin
+        operators = [op1, op2]
+        burnsAccepted = True
+        collections = Map.fromList
+          [("posters", Some NftUniqueness_Policy), ("domains", Some NftUniqueness_Enforced)]
+        approved = []
+      approve cid operator = exerciseCmd cid NftRulesProposal_Approve with operator
+  proposalCid <- submit admin do createCmd proposal
+  mustFail "the registry approving in an operator's name" $ by [admin] (approve proposalCid op1)
+  mustFail "approving as a party that is not a proposed operator" $ by [admin] (approve proposalCid admin)
+  outcome <- trySubmit (actAs outsider <> readAs admin) (approve proposalCid outsider)
+  either (const (pure ())) (const (fail "an outsider approved a proposal")) outcome
+  first <- submit op1 (approve proposalCid op1)
+  first.rulesCid === None
+  first.collectionCids === TextMap.empty
+  let secondCid = fromSome first.proposalCid
+  Some afterFirst <- queryContractId op2 secondCid
+  afterFirst === proposal with approved = [op1]
+  mustFailWithMessage "has already approved" $ by [op1] (approve secondCid op1)
+  final <- submit op2 (approve secondCid op2)
+  final.proposalCid === None
+  let rulesCid = fromSome final.rulesCid
+  Some rules <- queryContractId admin rulesCid
+  rules === NftRules with
+    admin; operators = [op1, op2]; burnsAccepted = True; collections = proposal.collections
+  map fst (TextMap.toList final.collectionCids) === ["domains"]
+  proposals <- query @NftRulesProposal admin
+  proposals === []
+  let registry = Registry with admin; operators = [op1, op2]; rulesCid; burnsAccepted = True
+  runConformance (referenceAdapter "ap-t" registry "posters" transferable)
+  runConformance (referenceAdapter "ap-e" registry "domains" enforced)
+
+-- | An operator's approval counts until its proposal ends, so an operator that approves two open
+-- proposals can end up signing two rules contracts, which the ledger cannot refuse. Checking for
+-- existing rules is not enough: there are none at either approval. Rejecting the first proposal
+-- before approving the second prevents it.
+test_rules_proposal_open_approvals : Script ()
+test_rules_proposal_open_approvals = do
+  admin <- allocateParty "ao-registry"
+  careful <- allocateParty "ao-careful"
+  other <- allocateParty "ao-other"
+  let proposal = NftRulesProposal with
+        admin; operators = [careful, other]; burnsAccepted = False; approved = []
+        collections = Map.fromList [("domains", Some NftUniqueness_Enforced)]
+      approve operator cid = submit operator do exerciseCmd cid NftRulesProposal_Approve with operator
+      -- Both proposals are open when the operator approves the second one.
+      approveBoth betweenApprovals = do
+        first <- approve careful =<< submit admin do createCmd proposal
+        let firstCid = fromSome first.proposalCid
+        betweenApprovals firstCid
+        rules <- query @NftRules careful
+        rules === []
+        second <- approve careful =<< submit admin do createCmd proposal with burnsAccepted = True
+        pure (firstCid, fromSome second.proposalCid)
+  (firstCid, secondCid) <- approveBoth \firstCid ->
+    submit careful do exerciseCmd firstCid NftRulesProposal_Reject with operator = careful
+  mustFail "the last approval of a rejected proposal" $
+    by [other] (exerciseCmd firstCid NftRulesProposal_Approve with operator = other)
+  submit careful do exerciseCmd secondCid NftRulesProposal_Reject with operator = careful
+  -- Without the reject, the other operator completes both.
+  (firstCid, secondCid) <- approveBoth \_ -> pure ()
+  _ <- approve other firstCid
+  _ <- approve other secondCid
+  rules <- query @NftRules careful
+  length rules === 2
+
+test_rules_proposal_refusals : Script ()
+test_rules_proposal_refusals = do
+  admin <- allocateParty "aq-registry"
+  op1 <- allocateParty "aq-operator-1"
+  op2 <- allocateParty "aq-operator-2"
+  outsider <- allocateParty "aq-outsider"
+  let proposal = NftRulesProposal with
+        admin; operators = [op1, op2]; burnsAccepted = False; collections = Map.empty; approved = []
+      refuse label p = mustFail label $ by [admin] (createCmd p)
+  refuse "a proposal that claims an approval the operator did not sign" proposal with approved = [op1]
+  refuse "a proposal without operators" proposal with operators = []
+  refuse "a proposal with the registry as its operator" proposal with operators = [admin]
+  refuse "a proposal that names an operator twice" proposal with operators = [op1, op1]
+  refuse "a proposal with a malformed collection id" proposal with
+    collections = Map.fromList [("a/b", None)]
+  mustFail "a proposal approved by a party that is not an operator" $
+    by [admin, outsider] (createCmd proposal with approved = [outsider])
+  mustFail "a proposal that everyone has approved" $
+    by [admin, op1, op2] (createCmd proposal with approved = [op1, op2])
+  -- An operator rejects before or after approving; the registry withdraws.
+  proposalCid <- submit admin do createCmd proposal
+  mustFail "an outsider rejecting" $ by [admin] (exerciseCmd proposalCid NftRulesProposal_Reject with operator = admin)
+  mustFail "an operator withdrawing" $ by [op1] (exerciseCmd proposalCid NftRulesProposal_Withdraw)
+  submit op2 do exerciseCmd proposalCid NftRulesProposal_Reject with operator = op2
+  proposalCid <- submit admin do createCmd proposal
+  approved <- submit op1 do exerciseCmd proposalCid NftRulesProposal_Approve with operator = op1
+  submit op1 do exerciseCmd (fromSome approved.proposalCid) NftRulesProposal_Reject with operator = op1
+  proposalCid <- submit admin do createCmd proposal
+  approved <- submit op1 do exerciseCmd proposalCid NftRulesProposal_Approve with operator = op1
+  submit admin do exerciseCmd (fromSome approved.proposalCid) NftRulesProposal_Withdraw
+  proposals <- query @NftRulesProposal admin
+  proposals === []
+  rules <- query @NftRules admin
+  rules === []
+
+
+-- Declaring collections
+------------------------
+
+test_declare_collections : Script ()
+test_declare_collections = do
+  registry <- setupRegistry "ad" True
+  let declare declarations = by [registry.admin] $
+        exerciseCmd registry.rulesCid NftRules_DeclareCollections with
+          declarations = map (uncurry NftCollectionDeclaration) declarations
+  mustFailWithMessage "must be non-empty" $ declare []
+  mustFailWithMessage "names is declared twice" $
+    declare [("names", Some NftUniqueness_Enforced), ("names", Some NftUniqueness_Policy)]
+  mustFailWithMessage "domains is already declared" $
+    declare [("names", Some NftUniqueness_Enforced), ("domains", Some NftUniqueness_Enforced)]
+  mustFailWithMessage "must not contain '/'" $ declare [("names", None), ("a/b", None)]
+  mustFail "a party other than the registry declaring" $
+    (declare [("names", None)]) with submitters = registry.operators
+  Some before <- queryContractId registry.admin registry.rulesCid
+  let batch = declare [("names", Some NftUniqueness_Enforced), ("tickets", None), ("handles", Some NftUniqueness_Enforced)]
+  result <- submit registry.admin batch.commands
+  sort (map fst (TextMap.toList result.collectionCids)) === ["handles", "names"]
+  forA_ (TextMap.toList result.collectionCids) \(collectionId, cid) -> do
+    Some record <- queryContractId registry.admin cid
+    record === NftCollection with
+      admin = registry.admin; operators = registry.operators; collectionId; issuedTokenIds = Set.empty
+  Some after <- queryContractId registry.admin result.rulesCid
+  after === before with
+    collections = Map.union before.collections $ Map.fromList
+      [("names", Some NftUniqueness_Enforced), ("tickets", None), ("handles", Some NftUniqueness_Enforced)]
+
+
+-- Offering in batches
+----------------------
+
+-- | A batch over a policy and two enforced collections: one offer per item in order, one update of
+-- each record, and the returned records serve the next batch.
+test_offer_mints : Script ()
+test_offer_mints = do
+  registry <- setupRegistry "ab" True
+  registry <- declareCollection registry "names" (Some NftUniqueness_Enforced)
+  let adapter = referenceAdapter "ab" registry "domains" enforced
+  alice <- allocateParty "ab-alice"
+  bob <- allocateParty "ab-bob"
+  domainsCid <- currentCollection registry "domains"
+  namesCid <- currentCollection registry "names"
+  let offer receiver collectionId tokenId nft =
+        NftMintOffer (basicAccount receiver) (itemIn registry collectionId tokenId nft)
+      offers =
+        [ offer alice "domains" "1" enforced
+        , offer bob "posters" "1" transferable
+        , offer bob "domains" "2" enforced
+        , offer alice "names" "1" enforced
+        , offer alice "licences" "1" soulbound ]
+  batch <- offerBatch registry offers [("domains", domainsCid), ("names", namesCid)]
+  (result, _) <- submitChecked adapter batch
+  offered <- forA result.instructionCids \cid -> do
+    Some instruction <- queryInterfaceContractId @V2.TransferInstruction registry.admin cid
+    reasonFromMeta instruction.transfer.meta === "batch"
+    instruction.transfer.sender === mintAccount
+    pure (instruction.transfer.receiver, instruction.transfer.instrumentId)
+  offered === map (\o -> (o.receiver, o.item.instrumentId)) offers
+  let recordOf collectionId = fromSomeNote collectionId (TextMap.lookup collectionId result.collectionCids)
+  map fst (TextMap.toList result.collectionCids) === ["domains", "names"]
+  Some domains <- queryContractId registry.admin (recordOf "domains")
+  domains.issuedTokenIds === Set.fromList ["1", "2"]
+  Some names <- queryContractId registry.admin (recordOf "names")
+  names.issuedTokenIds === Set.fromList ["1"]
+  -- Each offer is accepted on its own.
+  let [first, _, third, _, _] = result.instructionCids
+  _ <- acceptVia adapter bob third
+  _ <- acceptVia adapter alice first
+  -- The result's records go into the next batch; issued ids stay refused, alone and in a batch.
+  let next ids = offerBatch registry [ offer bob "domains" tokenId enforced | tokenId <- ids ]
+        [("domains", recordOf "domains")]
+  mustFailWithMessage "2 was already issued" =<< next ["3", "2"]
+  mustFailWithMessage "1 was already issued" =<<
+    offerItem registry bob (itemIn registry "domains" "1" enforced) (Some (recordOf "domains"))
+  _ <- submitChecked adapter =<< next ["3", "4"]
+  pure ()
+
+test_offer_mints_refusals : Script ()
+test_offer_mints_refusals = do
+  registry <- setupRegistry "ae" True
+  registry <- declareCollection registry "names" (Some NftUniqueness_Enforced)
+  alice <- allocateParty "ae-alice"
+  bob <- allocateParty "ae-bob"
+  domainsCid <- currentCollection registry "domains"
+  namesCid <- currentCollection registry "names"
+  let to receiver = NftMintOffer (basicAccount receiver)
+      poster = to alice (itemIn registry "posters" "1" transferable)
+      domain tokenId = to alice (itemIn registry "domains" tokenId enforced)
+      refuse message offers records = mustFailWithMessage message =<< offerBatch registry offers records
+  refuse "offers: must be non-empty" [] []
+  refuse "is offered twice" [domain "1", domain "2", domain "1"] [("domains", domainsCid)]
+  refuse "is offered twice" [poster, poster with receiver = basicAccount bob] []
+  refuse "is issued through its collection record" [domain "1"] []
+  refuse "only an item with enforced uniqueness" [poster] [("domains", domainsCid)]
+  refuse "only an item with enforced uniqueness" [domain "1"] [("domains", domainsCid), ("names", namesCid)]
+  refuse "not this registry's record" [domain "1"] [("domains", namesCid)]
+  refuse "must be a regular account" [poster with receiver = burnAccount] []
+  refuse "is not declared" [poster, to alice (itemIn registry "unknown" "1" transferable)] []
+  refuse "must declare its collection's uniqueness" [poster, to alice (itemIn registry "posters" "2" enforced)] []
+  -- One bad offer refuses the batch, so the record still holds nothing.
+  Some record <- queryContractId registry.admin domainsCid
+  record.issuedTokenIds === Set.empty
+  good <- offerBatch registry [poster] []
+  mustFail "a party other than the registry offering" good with submitters = registry.operators
+  -- The deadline must lie in the future, and the request must not.
+  now <- getTime
+  let at requestedAt executeBefore = by [registry.admin] $
+        exerciseCmd registry.rulesCid NftRules_OfferMints with
+          offers = [poster]; collectionCids = TextMap.empty; requestedAt; executeBefore; reason = ""
+  mustFailWithMessage "executeBefore: must be in the future" $ at now now
+  mustFailWithMessage "requestedAt: must not be in the future" $
+    at (now `addRelTime` days 1) (now `addRelTime` days 2)
+  -- The record checks a list of its own.
+  let reserve ids = by [registry.admin] $ exerciseCmd domainsCid NftCollection_ReserveAll with
+        instrumentIds = ids
+      domainId = nftInstrumentId registry.admin "domains"
+  mustFailWithMessage "1 is reserved twice" $ reserve [domainId "1", domainId "1"]
+  mustFailWithMessage "must be non-empty" $ reserve []
+  mustFailWithMessage "belongs to another collection" $
+    reserve [domainId "1", nftInstrumentId registry.admin "names" "1"]
+  mustFailWithMessage "must be the registry" $ reserve [nftInstrumentId bob "domains" "1"]
+
+-- | Section 3, "Identifier privacy": an id that contains the party id of the receiving account's
+-- owner or provider is not issued, alone or in a batch. Another party's id is not detected, and an
+-- item may later move to a party its id names.
+test_party_id_in_instrument_id : Script ()
+test_party_id_in_instrument_id = do
+  registry <- setupRegistry "ai" True
+  let adapter = referenceAdapter "ai" registry "posters" transferable
+  alice <- allocateParty "ai-alice"
+  bob <- allocateParty "ai-bob"
+  custodian <- allocateParty "ai-custodian"
+  let named party = itemIn registry "posters" ("member/" <> partyToText party <> "/1") transferable
+      custody = V2.Account with owner = Some alice; provider = Some custodian; id = "vault"
+  mustFailWithMessage "party id of the account's owner" =<< offerItem registry alice (named alice) None
+  mustFailWithMessage "party id of the account's owner" =<<
+    offerBatch registry [NftMintOffer (basicAccount alice) (named alice)] []
+  mustFailWithMessage "party id of the account's provider" =<<
+    offerBatch registry [NftMintOffer custody (named custodian)] []
+  instrumentIdPrivacyProblems (basicAccount alice) (named bob).instrumentId.id === []
+  (offerCid, _) <- submitChecked adapter =<< offerItem registry alice (named bob) None
+  holdingCid <- acceptVia adapter alice offerCid
+  transfer <- basicTransfer alice bob holdingCid
+  _ <- submitChecked adapter =<< transferVia (factoryOf registry) [alice, bob] transfer
+  pure ()
+
+
+-- Replacing operators
+----------------------
+
+-- | Who authorizes a change of settings: the registry, every current operator and every new one.
+test_update_settings_authority : Script ()
+test_update_settings_authority = do
+  registry <- setupRegistry "au" False
+  let [op1] = registry.operators
+  op2 <- allocateParty "au-operator-2"
+  let update newOperators newBurnsAccepted submitters = by submitters $
+        exerciseCmd registry.rulesCid NftRules_UpdateSettings with newOperators; newBurnsAccepted
+      refuse label newOperators submitters = mustFail label (update newOperators False submitters)
+  refuse "the registry alone replacing its operator" [op2] [registry.admin]
+  refuse "the registry and the new operator replacing the current one" [op2] [registry.admin, op2]
+  refuse "the registry and the current operator naming one that did not agree" [op2] [registry.admin, op1]
+  refuse "the operators without the registry" [op2] [op1, op2]
+  mustFail "the registry alone changing the burn policy" $ update [op1] True [registry.admin]
+  mustFailWithMessage "must keep at least one" $ update [] False [registry.admin, op1]
+  mustFailWithMessage "must not include the registry" $ update [registry.admin] False [registry.admin, op1]
+  mustFailWithMessage "must be distinct" $ update [op2, op2] False [registry.admin, op1, op2]
+  Some before <- queryContractId registry.admin registry.rulesCid
+  -- The burn policy alone, then an operator added, then the first one leaving with its consent.
+  rulesCid <- submit (actAs [registry.admin, op1]) (update [op1] True []).commands
+  Some rules <- queryContractId registry.admin rulesCid
+  rules === before with burnsAccepted = True
+  registry <- updateOperators registry with rulesCid [op1, op2]
+  mustFail "one of two operators leaving without the other's consent" $ by [registry.admin, op1] $
+    exerciseCmd registry.rulesCid NftRules_UpdateSettings with newOperators = [op1]; newBurnsAccepted = True
+  registry <- updateOperators registry [op2]
+  Some rules <- queryContractId registry.admin registry.rulesCid
+  rules.collections === before.collections
+  signatory rules === signatory (rules with operators = [op2])
+
+-- | A registry without operators may stay without, or gain one.
+test_update_settings_without_operators : Script ()
+test_update_settings_without_operators = do
+  admin <- allocateParty "aw-registry"
+  operator <- allocateParty "aw-operator"
+  rulesCid <- submit admin do
+    createCmd NftRules with
+      admin; operators = []; burnsAccepted = False; collections = Map.fromList [("posters", Some NftUniqueness_Policy)]
+  rulesCid <- submit admin do
+    exerciseCmd rulesCid NftRules_UpdateSettings with newOperators = []; newBurnsAccepted = True
+  let registry = Registry with admin; operators = []; rulesCid; burnsAccepted = True
+      adapter = referenceAdapter "aw" registry "posters" transferableRevocable
+  alice <- allocateParty "aw-alice"
+  holdingCid <- issue adapter alice "1"
+  registry <- updateOperators registry [operator]
+  mustFail "the registry adding an operator's signature to a holding" $
+    by [admin] (replaceHoldingOperators registry [operator] holdingCid)
+  submit (actAs [admin, operator]) (replaceHoldingOperators registry [operator] holdingCid)
+  pure ()
+
+-- | Replacing the operators of items, in owner custody and in registry custody. The registry alone,
+-- or with the new operators, cannot; nor can anyone move an item to operators other than those of
+-- the registry's rules. The item keeps everything else, the change is one holdings change without a
+-- transfer, and the item then moves under the new rules.
+test_replace_holding_operators : Script ()
+test_replace_holding_operators = do
+  forA_ [("t", transferable), ("r", transferableRevocable)] \(suffix, nft) -> do
+    let label = "ah-" <> suffix
+    registry <- setupRegistry label True
+    let [op1] = registry.operators
+    alice <- allocateParty (label <> "-alice")
+    bob <- allocateParty (label <> "-bob")
+    op2 <- allocateParty (label <> "-operator-2")
+    holdingCid <- issue (referenceAdapter label registry "posters" nft) alice "1"
+    Some before <- queryContractId alice (asItem holdingCid)
+    mustFailWithMessage "already sign this contract" $
+      by [registry.admin, op1] (replaceHoldingOperators registry [op1] holdingCid)
+    mustFailWithMessage "must be the operators of the rules" $
+      by [registry.admin, op1, op2] (replaceHoldingOperators registry [op2] holdingCid)
+    registry <- updateOperators registry [op2]
+    let adapter = referenceAdapter label registry "posters" nft
+        move = replaceHoldingOperators registry [op2] holdingCid
+    transfer <- basicTransfer alice bob holdingCid
+    mustFailWithMessage "operators differ from the registry's" =<<
+      transferVia (factoryOf registry) [alice, bob] transfer
+    mustFail "the registry alone replacing an item's operator" $ by [registry.admin] move
+    mustFail "the registry and the new operator replacing an item's operator" $ by [registry.admin, op2] move
+    mustFail "the registry, the new operator and the owner replacing an item's operator" $
+      by [registry.admin, op2, alice] move
+    mustFail "the registry and the current operator moving an item to an operator that did not agree" $
+      by [registry.admin, op1] move
+    mustFail "the operators replacing an item's operator without the registry" $ by [op1, op2] move
+    mustFail "naming only the operators that agree" $
+      by [registry.admin, op1] (replaceHoldingOperators registry [op1] holdingCid)
+    -- Rules the registry signs alone do not release the item from its operator.
+    aloneCid <- submit registry.admin do
+      createCmd NftRules with admin = registry.admin; operators = []; burnsAccepted = True; collections = Map.empty
+    let unsign = replaceHoldingOperators registry with rulesCid = aloneCid
+    mustFail "the registry dropping an item's operator" $ by [registry.admin] (unsign [] holdingCid)
+    mustFailWithMessage "must keep at least one" $ by [registry.admin, op1] (unsign [] holdingCid)
+    -- Nor do another registry's rules.
+    other <- setupRegistry (label <> "-other") True
+    otherRules <- rulesDisclosure other
+    mustFailWithMessage "belong to another registry" Submission with
+      submitters = [registry.admin, op1, op2] <> other.operators
+      disclosures = [otherRules]
+      commands = replaceHoldingOperators other other.operators holdingCid
+    (newCid, changes) <- submitChecked adapter $ by [registry.admin, op1, op2] move
+    [change] <- pure changes
+    change.account === basicAccount alice
+    change.inputHoldingCids === [holdingCid]
+    change.outputHoldingCids === [toInterfaceContractId newCid]
+    change.transferLegSides === []
+    reasonFromMeta change.extraArgs.meta === "operators replaced"
+    Some after <- queryContractId alice newCid
+    after === before with operators = [op2]
+    -- The replaced operator no longer sees the item, and the owner moves it under the new rules.
+    gone <- queryContractId op1 newCid
+    gone === None
+    transfer <- basicTransfer alice bob (toInterfaceContractId newCid)
+    _ <- submitChecked adapter =<< transferVia (factoryOf registry) [alice, bob] transfer
+    pure ()
+
+-- | An item with an open transfer keeps its operators until the transfer ends. A transfer and a mint
+-- offer opened before the operators changed can still be accepted; an allocation made before cannot
+-- settle, and its authorizer withdraws it. The items are moved afterwards.
+test_replace_operators_with_open_instructions : Script ()
+test_replace_operators_with_open_instructions = do
+  registry <- setupRegistry "ao" True
+  let old = referenceAdapter "ao" registry "posters" transferable
+      [op1] = registry.operators
+  alice <- allocateParty "ao-alice"
+  bob <- allocateParty "ao-bob"
+  venue <- allocateParty "ao-venue"
+  op2 <- allocateParty "ao-operator-2"
+  sentCid <- issue old alice "1"
+  allocatedCid <- issue old alice "2"
+  (offerCid, _) <- submitChecked old =<< old.offerMint (basicAccount bob) "3"
+  (pending, _) <- submitChecked old =<< transferVia (factoryOf registry) [alice] =<< basicTransfer alice bob sentCid
+  let V2.TransferInstructionResult_Pending transferCid = pending.output
+  settlement <- settlementInfo venue "before the change"
+  now <- getTime
+  let leg = AllocationV2.TransferLeg "leg" (basicAccount alice) (basicAccount bob) 1.0
+        (nftInstrumentId registry.admin "posters" "2").id emptyMetadata
+      deadline = Some (now `addRelTime` days 1)
+  sendCid <- allocateFor old alice settlement deadline [senderSide leg] [allocatedCid]
+  receiveCid <- allocateFor old bob settlement deadline [receiverSide leg] []
+  registry <- updateOperators registry [op2]
+  let adapter = referenceAdapter "ao" registry "posters" transferable
+      move holdingCid = by [registry.admin, op1, op2] (replaceHoldingOperators registry [op2] holdingCid)
+  held <- queryInterface @V2.Holding alice
+  let locked = [ cid | (cid, Some holding) <- held, isSome holding.lock ]
+  length locked === 2
+  forA_ locked \cid -> mustFailWithMessage "operators of a locked holding" (move cid)
+  -- The transfer and the mint offer complete under the new rules.
+  forA_ [transferCid, offerCid] \cid -> do
+    receivedCid <- acceptVia adapter bob cid
+    _ <- submitChecked adapter (move receivedCid)
+    pure ()
+  factory <- settlementFactoryOf registry [sendCid, receiveCid]
+  mustFailWithMessage "is not one of this registry's allocations" Submission with
+    submitters = [venue]
+    disclosures = factory.disclosures
+    commands = exerciseCmd factory.factoryCid AllocationV2.SettlementFactory_SettleBatch with
+      settlement
+      transferLegs = [leg]
+      allocations = map nonIteratedAllocation [sendCid, receiveCid]
+      actors = [venue]
+      extraArgs = ExtraArgs with context = factory.context; meta = emptyMetadata
+  args <- allocationArgsOf registry sendCid
+  _ <- submitChecked adapter Submission with
+    submitters = [alice]
+    disclosures = args.disclosures
+    commands = exerciseCmd sendCid AllocationV2.Allocation_Withdraw with
+      actors = [alice]
+      extraArgs = ExtraArgs with context = args.context; meta = emptyMetadata
+  [(freeCid, _)] <- queryInterface @V2.Holding alice
+  _ <- submitChecked adapter (move freeCid)
+  pure ()
+
+-- | An item whose allocation lock has expired is unlocked: it moves to the new operators and the
+-- stale lock is dropped.
+test_replace_operators_after_expired_lock : Script ()
+test_replace_operators_after_expired_lock = do
+  registry <- setupRegistry "ax" True
+  let adapter = referenceAdapter "ax" registry "posters" transferable
+      [op1] = registry.operators
+  alice <- allocateParty "ax-alice"
+  bob <- allocateParty "ax-bob"
+  venue <- allocateParty "ax-venue"
+  op2 <- allocateParty "ax-operator-2"
+  holdingCid <- issue adapter alice "1"
+  settlement <- settlementInfo venue "lapses"
+  now <- getTime
+  let leg = AllocationV2.TransferLeg "leg" (basicAccount alice) (basicAccount bob) 1.0
+        (nftInstrumentId registry.admin "posters" "1").id emptyMetadata
+  _ <- allocateFor adapter alice settlement (Some (now `addRelTime` days 1)) [senderSide leg] [holdingCid]
+  registry <- updateOperators registry [op2]
+  [(lockedCid, _)] <- queryInterface @V2.Holding alice
+  let move = by [registry.admin, op1, op2] (replaceHoldingOperators registry [op2] lockedCid)
+  mustFailWithMessage "operators of a locked holding" move
+  passTime (days 1)
+  (newCid, _) <- submitChecked adapter move
+  Some moved <- queryContractId alice newCid
+  moved.holding.lock === None
+
+-- | Replacing the operators of an enforced collection's record. Until it moves, the new rules refuse
+-- to mint in the collection. The moved record holds every id issued before, the old record is gone,
+-- and records the registry makes up are refused, so no id is ever issued twice.
+test_replace_collection_operators : Script ()
+test_replace_collection_operators = do
+  registry <- setupRegistry "ac" True
+  let old = referenceAdapter "ac" registry "domains" enforced
+      [op1] = registry.operators
+  alice <- allocateParty "ac-alice"
+  op2 <- allocateParty "ac-operator-2"
+  _ <- issue old alice "1"
+  oldCid <- currentCollection registry "domains"
+  Some before <- queryContractId registry.admin oldCid
+  registry <- updateOperators registry [op2]
+  let adapter = referenceAdapter "ac" registry "domains" enforced
+      moveOf cid rulesCid newOperators = exerciseCmd cid NftCollection_ReplaceOperators with newOperators; rulesCid
+      move = moveOf oldCid registry.rulesCid [op2]
+      again = offerItem registry alice (itemIn registry "domains" "1" enforced)
+      fresh = offerItem registry alice (itemIn registry "domains" "2" enforced)
+  mustFailWithMessage "not this registry's record" =<< fresh (Some oldCid)
+  mustFail "the registry alone replacing a record's operator" $ by [registry.admin] move
+  mustFail "the registry and the new operator replacing a record's operator" $ by [registry.admin, op2] move
+  mustFail "the registry and the current operator naming one that did not agree" $ by [registry.admin, op1] move
+  mustFail "the operators without the registry" $ by [op1, op2] move
+  aloneCid <- submit registry.admin do
+    createCmd NftRules with
+      admin = registry.admin; operators = []; burnsAccepted = True
+      collections = Map.fromList [("domains", Some NftUniqueness_Enforced)]
+  mustFailWithMessage "must keep at least one" $ by [registry.admin, op1] (moveOf oldCid aloneCid [])
+  -- An empty record the registry makes up is not laundered into one the new operator signs.
+  forgedCid <- submit registry.admin do
+    createCmd NftCollection with
+      admin = registry.admin; operators = []; collectionId = "domains"; issuedTokenIds = Set.empty
+  mustFail "the registry moving a record it made up" $ by [registry.admin] (moveOf forgedCid registry.rulesCid [op2])
+  mustFailWithMessage "not this registry's record" =<< again (Some forgedCid)
+  newCid <- submit (actAs [registry.admin, op1, op2]) move
+  Some after <- queryContractId registry.admin newCid
+  after === before with operators = [op2]
+  mustFail "minting through the archived record" =<< again (Some oldCid)
+  mustFail "moving the archived record again" $ by [registry.admin, op1, op2] move
+  mustFailWithMessage "1 was already issued" =<< again (Some newCid)
+  submit registry.admin do archiveCmd forgedCid
+  -- Minting works again, singly and in a batch, and the whole suite passes under the new operator.
+  _ <- issue adapter alice "2"
+  currentCid <- currentCollection registry "domains"
+  _ <- submitChecked adapter =<< offerBatch registry
+    [ NftMintOffer (basicAccount alice) (itemIn registry "domains" tokenId enforced) | tokenId <- ["3", "4"] ]
+    [("domains", currentCid)]
+  runConformance (referenceAdapter "ac-suite" registry "domains" enforced)
+  -- A record moves only to rules that declare its collection as enforced.
+  strayCid <- submit (actAs [registry.admin, op1]) do
+    createCmd NftCollection with
+      admin = registry.admin; operators = [op1]; collectionId = "posters"; issuedTokenIds = Set.empty
+  mustFailWithMessage "do not declare the collection" $
+    by [registry.admin, op1, op2] (moveOf strayCid registry.rulesCid [op2])

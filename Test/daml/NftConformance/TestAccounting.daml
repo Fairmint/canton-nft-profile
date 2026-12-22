@@ -1,0 +1,92 @@
+-- | The conformance suite's event accounting itself: a holding that a transaction creates and
+-- archives again is part of the accounting, so an implementation that does so without reporting it
+-- fails the suite, and so is a decoder that would not see such a holding.
+module NftConformance.TestAccounting where
+
+import DA.Assert ((===))
+import DA.Text qualified as T
+
+import Daml.Script
+
+import Splice.Api.Token.MetadataV1
+import Splice.Api.Token.HoldingV2 qualified as V2
+import Splice.TokenStandard.Utils (basicAccount)
+
+import Nft.Profile.Conformance
+import Nft.Profile.Utils (nftInstrumentId)
+
+-- | A holding of an item, with no event log of its own.
+template TransientHolding
+  with
+    admin : Party
+    owner : Party
+  where
+    signatory admin
+    observer owner
+
+    interface instance V2.Holding for TransientHolding where
+      view = V2.HoldingView with
+        account = basicAccount owner
+        instrumentId = nftInstrumentId admin "transient" "1"
+        amount = 1.0
+        lock = None
+        meta = emptyMetadata
+
+-- | A registry choice that creates a holding and archives it in the same transaction, reporting
+-- nothing.
+template TransientMaker
+  with
+    admin : Party
+    owner : Party
+  where
+    signatory admin
+
+    nonconsuming choice TransientMaker_Make : ()
+      controller admin
+      do
+        cid <- create TransientHolding with admin; owner
+        archive cid
+
+decodeTransient : Created -> Optional (ContractId V2.Holding, V2.HoldingView)
+decodeTransient created = do
+  cid <- fromAnyContractId @TransientHolding created.contractId
+  holding <- fromAnyTemplate @TransientHolding created.argument
+  pure (toInterfaceContractId cid, view (toInterface @V2.Holding holding))
+
+test_accounting_sees_transient_holdings : Script ()
+test_accounting_sees_transient_holdings = do
+  admin <- allocateParty "acct-registry"
+  owner <- allocateParty "acct-owner"
+  makerCid <- submit admin do createCmd TransientMaker with admin; owner
+  before <- snapshotHoldings admin
+  outcome <- trySubmitResultAndTree (actAs admin) do
+    exerciseCmd makerCid TransientMaker_Make
+  tree <- either (\err -> fail (show err)) (pure . snd) outcome
+  after <- snapshotHoldings admin
+  before === after
+  -- With only the snapshots, the transient holding is invisible.
+  snd (holdingsChangeProblems admin (const None) before tree after) === []
+  -- With the tree's created holdings, it is an unreported creation and an unreported archive.
+  let (_, problems) = holdingsChangeProblems admin decodeTransient before tree after
+  assertMsg ("expected the unreported transient holding, got " <> show problems) $
+    any ("created holding" `T.isPrefixOf`) problems && any ("archived holding" `T.isPrefixOf`) problems
+
+-- | The decoder is checked on the holdings that stay active: one it does not recognise, or decodes
+-- differently from the ledger's view, is a problem.
+test_accounting_checks_the_decoder : Script ()
+test_accounting_checks_the_decoder = do
+  admin <- allocateParty "acct-registry"
+  owner <- allocateParty "acct-owner"
+  before <- snapshotHoldings admin
+  outcome <- trySubmitResultAndTree (actAs admin) do
+    createCmd TransientHolding with admin; owner
+  tree <- either (\err -> fail (show err)) (pure . snd) outcome
+  after <- snapshotHoldings admin
+  let decoderProblems decode =
+        filter ("createdHolding" `T.isPrefixOf`) (snd (holdingsChangeProblems admin decode before tree after))
+      misreport created = do
+        (cid, holding) <- decodeTransient created
+        pure (cid, holding with amount = 2.0)
+  decoderProblems decodeTransient === []
+  map (T.isInfixOf "does not recognise holding") (decoderProblems (const None)) === [True]
+  map (T.isInfixOf "differently from its Holding view") (decoderProblems misreport) === [True]

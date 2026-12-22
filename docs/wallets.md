@@ -1,0 +1,602 @@
+# Wallets, indexers and verifiers
+
+How to find, show, accept, transfer, burn and verify items of the Canton NFT Profile
+([CIP-0133](https://github.com/canton-foundation/cips/blob/main/cip-0133/cip-0133.md)).
+
+An item is an ordinary holding of Token Standard V2 (CIP-0112) with amount `1.0`. A wallet that
+supports Token Standard V2 can already hold it, accept it and send it. To support items well, add
+four things:
+
+1. Read the `Nft` view, and offer no transfer of a soulbound item.
+2. Show the name and image from the holding's metadata.
+3. Show what an offered item is before the user accepts it, above all whether it is revocable.
+4. Check who signed a contract before you show or use it.
+
+The requests below use the JSON Ledger API v2 of the user's own participant (the node that hosts the
+user's party) and the HTTP API of the item's registry. `"<...>"` stands for a value that you fill
+in, sometimes a whole object.
+
+In TypeScript, the [NFT reader](../nft-reader/README.md) does the first two and checks the
+registry's signature. It has no dependencies.
+
+- [Names and ids](#names-and-ids)
+- [Find a user's items](#find-a-users-items)
+- [Show an item](#show-an-item)
+- [Find and show an offer](#find-and-show-an-offer)
+- [Accept, reject or withdraw](#accept-reject-or-withdraw)
+- [Transfer an item](#transfer-an-item)
+- [Burn an item](#burn-an-item)
+- [Pay for an item](#pay-for-an-item)
+- [When a context is stale](#when-a-context-is-stale)
+- [Safety checks](#safety-checks)
+- [Verify an item that someone shows you](#verify-an-item-that-someone-shows-you)
+- [Follow items in an index](#follow-items-in-an-index)
+- [Example wallet](#example-wallet)
+
+## Names and ids
+
+A Daml interface is named `<package>:<module>:<name>`. In a request, `#` and the package name select
+the interface. Responses name it by package id, a hash of the package's content.
+
+| Interface             | Id in a request                                                                                        |
+| --------------------- | ------------------------------------------------------------------------------------------------------ |
+| `Nft`                 | `#fairmint-placeholder-splice-api-token-non-fungible-v1:Splice.Api.Token.NonFungible.V1:Nft`           |
+| `Holding`             | `#splice-api-token-holding-v2:Splice.Api.Token.HoldingV2:Holding`                                      |
+| `TransferInstruction` | `#splice-api-token-transfer-instruction-v2:Splice.Api.Token.TransferInstructionV2:TransferInstruction` |
+| `TransferFactory`     | `#splice-api-token-transfer-instruction-v2:Splice.Api.Token.TransferInstructionV2:TransferFactory`     |
+
+The package ids are in the [README](../README.md#packages-and-package-ids). Keep the id of `Nft` in
+configuration. Splice is expected to publish this interface as `splice-api-token-non-fungible-v1`,
+with the same module and name but another package id. A template can then implement both, and one
+item can carry two `Nft` views.
+
+An item's id is its `instrumentId`: the registry's party in `admin`, and an `id` of the form
+`cip-133/id:nft/<collectionId>/<tokenId>`. A collection id has no `/`; a token id may have one, so
+split at the first `/` after the prefix. Always compare both fields. Another registry can use the
+same `id`.
+
+## Find a user's items
+
+Read the offset of the ledger's end, then the active contracts at that offset. Ask for the `Holding`
+and `Nft` views in one request.
+
+```http
+GET /v2/state/ledger-end
+```
+
+```http
+POST /v2/state/active-contracts
+
+{
+  "activeAtOffset": "<offset>",
+  "eventFormat": {
+    "filtersByParty": {
+      "<alice>": {
+        "cumulative": [
+          {
+            "identifierFilter": {
+              "InterfaceFilter": {
+                "value": {
+                  "interfaceId": "#splice-api-token-holding-v2:Splice.Api.Token.HoldingV2:Holding",
+                  "includeInterfaceView": true,
+                  "includeCreatedEventBlob": false
+                }
+              }
+            }
+          },
+          {
+            "identifierFilter": {
+              "InterfaceFilter": {
+                "value": {
+                  "interfaceId": "#fairmint-placeholder-splice-api-token-non-fungible-v1:Splice.Api.Token.NonFungible.V1:Nft",
+                  "includeInterfaceView": true,
+                  "includeCreatedEventBlob": false
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "verbose": true
+  }
+}
+```
+
+A contract that implements both interfaces comes back once, with both views. The parts of one entry
+that matter:
+
+```json
+{
+  "contractId": "<holding contract id>",
+  "templateId": "<package id>:Nft.Profile.Reference:NftHolding",
+  "packageName": "NftProfileReference-v01",
+  "interfaceViews": [
+    {
+      "interfaceId": "<package id>:Splice.Api.Token.HoldingV2:Holding",
+      "viewStatus": { "code": 0, "message": "", "details": [] },
+      "viewValue": {
+        "account": { "owner": "<alice>", "provider": null, "id": "" },
+        "instrumentId": { "admin": "<gallery>", "id": "cip-133/id:nft/posters/1" },
+        "amount": "1.0000000000",
+        "lock": null,
+        "meta": { "values": { "cip-133/nft-name": "Poster 1" } }
+      }
+    },
+    {
+      "interfaceId": "<package id>:Splice.Api.Token.NonFungible.V1:Nft",
+      "viewStatus": { "code": 0, "message": "", "details": [] },
+      "viewValue": {
+        "mode": "NftMode_Transferable",
+        "uniqueness": "NftUniqueness_Policy",
+        "revocable": false,
+        "supersedes": null
+      }
+    }
+  ],
+  "signatories": ["<gallery>", "<operator>", "<alice>"]
+}
+```
+
+- Keep the entries whose `account.owner` is the user. A party can also see items as an account
+  provider, a registry or an operator.
+- A `lock` that is not `null` means that a transfer or a settlement is pending, unless its
+  `expiresAt` has passed. Show the item as pending and offer no transfer.
+- `null` fields at the end of a record can be missing. Treat a missing field as `null`.
+- A package name that the participant does not know fails the whole request with
+  `404 PACKAGE_NAMES_NOT_FOUND`. If that happens for the `Nft` interface, ask for `Holding` alone.
+- The answer is limited: a participant refuses with `413` instead of leaving entries out. See
+  [Limits](../reference-registry/README.md#limits) for the setting and for the paged endpoint of
+  newer participants.
+
+### Read the `Nft` view
+
+Tell three cases apart. The third is not the same as the first.
+
+| What you find                                                                                                                        | Treat the holding as                                        |
+| ------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------- |
+| No view of an `Nft` interface, and an id of another form                                                                             | An ordinary token                                           |
+| One `Nft` view that you can decode, or several that decode to the same values                                                        | An item                                                     |
+| An `Nft` view with a `viewStatus.code` other than `0`, a value you cannot decode, or two `Nft` views that decode to different values | An item with an unreadable view: show it, offer no transfer |
+
+The ledger returns only the views that you ask for. If a holding's id starts with `cip-133/id:nft/`
+but it has no `Nft` view, treat it as an item with an unreadable view: it can be soulbound. Once
+Splice publishes its package, add that interface to the query as well, on participants that know it.
+
+`readItem` of the [NFT reader](../nft-reader/README.md) applies these rules.
+
+Find the view by module and name (`:Splice.Api.Token.NonFungible.V1:Nft`), not by package id alone.
+Then an item that also carries the later Splice interface is still recognised.
+
+`mode` is `NftMode_Transferable` or `NftMode_Soulbound` and never changes. The owner of a soulbound
+item cannot transfer it or use it in a settlement. Offer only a burn. The ledger refuses a transfer
+in any case, so a wallet that ignores the mode shows a button that always fails.
+
+## Show an item
+
+Everything to show is in the `Holding` view's `meta.values`:
+
+1. **Name:** `cip-133/nft-name`. It is required.
+2. **Image:** `cip-133/nft-image`. If it is missing, use the `image` field of the JSON document at
+   `cip-133/nft-uri`. If both are missing, show the name alone.
+3. **Description:** `cip-133/nft-description`.
+4. **More attributes:** the document at `cip-133/nft-uri`, which should follow the ERC-721 metadata
+   schema. If `cip-133/nft-content-hash` is set, it is the hash of that document's bytes, such as
+   `sha256:` and 64 hex digits. Warn when it does not match.
+
+Keys under other prefixes are the registry's own, such as a seat count. Do not show the amount: it
+is always 1.
+
+The registry writes all of these values. Treat them as untrusted input. Escape the text, load only
+URI schemes that you expect, and do not run scripts from an SVG image or a document. Loading a
+remote image also tells its host the user's IP address.
+
+The registry's server describes each instrument. A wallet needs it only for `decimals` (always `0`)
+and `supportedApis`, so an item stays usable without it. Percent-encode the id, because it contains
+`/`:
+
+```http
+GET /registry/metadata/v1/instruments/cip-133%2Fid%3Anft%2Fposters%2F1
+```
+
+`404 {"error":"instrument not found"}` can mean that the registry withholds the item. Show it from
+its holding and treat `decimals` as `0`. Look items up by id, not in the registry's list: a registry
+lists only the items that it wants to be found.
+
+The registry's base URL is not in the holding. CIP-0056 describes
+[how to discover it](https://github.com/canton-foundation/cips/blob/main/cip-0056/cip-0056.md#off-ledger-api-discovery-and-access);
+otherwise it is configuration. Check that `adminId` in the answer of
+`GET /registry/metadata/v1/info` is the item's `instrumentId.admin`.
+
+## Find and show an offer
+
+A mint offer and a transfer from another owner are both transfer instructions that wait for the
+receiver. Ask for them as above, with this interface filter:
+
+```json
+{
+  "interfaceId": "#splice-api-token-transfer-instruction-v2:Splice.Api.Token.TransferInstructionV2:TransferInstruction",
+  "includeInterfaceView": true,
+  "includeCreatedEventBlob": false
+}
+```
+
+The parts of the view that matter:
+
+```json
+{
+  "transfer": {
+    "sender": { "owner": null, "provider": null, "id": "cip-112/mint" },
+    "receiver": { "owner": "<alice>", "provider": null, "id": "" },
+    "amount": "1.0000000000",
+    "instrumentId": { "admin": "<gallery>", "id": "cip-133/id:nft/posters/1" },
+    "requestedAt": "2026-12-01T09:00:00Z",
+    "executeBefore": "2026-12-02T09:00:00Z",
+    "inputHoldingCids": [],
+    "meta": { "values": { "splice.lfdecentralizedtrust.org/reason": "Launch" } }
+  },
+  "availableActions": [
+    [{ "tag": "TIA_Accept", "value": {} }, [["<alice>"]]],
+    [{ "tag": "TIA_Reject", "value": {} }, [["<alice>"]]],
+    [{ "tag": "TIA_Withdraw", "value": {} }, [["<gallery>"]]]
+  ],
+  "meta": {
+    "values": {
+      "cip-133/nft-name": "Poster 1",
+      "nft-profile-reference/mode": "transferable",
+      "nft-profile-reference/revocable": "false"
+    }
+  }
+}
+```
+
+- The sender account `cip-112/mint`, with no owner, marks a mint offer.
+- `availableActions` lists, for each action, the groups of parties that can take it together. Offer
+  an action when the user's party alone is one of the groups. An account with a provider needs both
+  parties.
+- After `executeBefore` the receiver can no longer accept. The receiver can still reject, and the
+  sender can still withdraw, which unlocks the item.
+- The view's `meta` shows what is offered: the item's `cip-133/nft-*` content, and under the
+  reference implementation's own prefix its mode and whether it is revocable. CIP-0133 defines no
+  key for these two, so another registry may not show them. Then look for them in the contract's own
+  fields, or tell the user that they are unknown.
+
+Before the user accepts, say so if the item is revocable (the registry can take it back without the
+owner) or soulbound (the owner can never pass it on). A missing `revocable` means that the registry
+makes no claim.
+
+## Accept, reject or withdraw
+
+Accepting takes two requests. First ask the registry for the **choice context**: data the choice
+needs, and **disclosed contracts**, which are contracts that the user's participant does not have.
+
+```http
+POST /registry/transfer-instruction/v2/<instruction contract id>/choice-contexts/accept
+
+{ "excludeDebugFields": true }
+```
+
+```json
+{
+  "choiceContextData": {
+    "values": {
+      "nft-profile-reference/rules": { "tag": "AV_ContractId", "value": "<rules contract id>" }
+    }
+  },
+  "disclosedContracts": [
+    {
+      "templateId": "<package id>:Nft.Profile.Reference:NftRules",
+      "contractId": "<rules contract id>",
+      "createdEventBlob": "<blob>",
+      "synchronizerId": "<synchronizer id>"
+    }
+  ]
+}
+```
+
+Then submit the choice to the user's participant. Pass `choiceContextData` as `extraArgs.context`
+and `disclosedContracts` as they are:
+
+```http
+POST /v2/commands/submit-and-wait-for-transaction
+
+{
+  "commands": {
+    "commandId": "<a new id for this action>",
+    "userId": "<ledger user>",
+    "actAs": ["<alice>"],
+    "commands": [
+      {
+        "ExerciseCommand": {
+          "templateId": "#splice-api-token-transfer-instruction-v2:Splice.Api.Token.TransferInstructionV2:TransferInstruction",
+          "contractId": "<instruction contract id>",
+          "choice": "TransferInstruction_Accept",
+          "choiceArgument": {
+            "actors": ["<alice>"],
+            "extraArgs": { "context": "<choiceContextData>", "meta": { "values": {} } }
+          }
+        }
+      }
+    ],
+    "disclosedContracts": "<disclosedContracts>"
+  }
+}
+```
+
+The item is now a holding of the user. To reject an offer, use `choice-contexts/reject` and
+`TransferInstruction_Reject`. To take back a transfer that the user sent, use
+`choice-contexts/withdraw` and `TransferInstruction_Withdraw`.
+
+A wallet that signs outside the participant sends the same commands to
+`POST /v2/interactive-submission/prepare` first. The reference's own time checks hold until the
+deadline in the transfer, not only near the time of preparation. The network has limits of its own,
+and a prepared transaction fails once a contract that it uses is archived.
+
+## Transfer an item
+
+Build the transfer. `inputHoldingCids` names exactly one holding, and the amount is `1.0`.
+`requestedAt` must not be in the future on the ledger's clock, so set it a minute back.
+
+```json
+{
+  "sender": { "owner": "<alice>", "provider": null, "id": "" },
+  "receiver": { "owner": "<bob>", "provider": null, "id": "" },
+  "amount": "1.0",
+  "instrumentId": { "admin": "<gallery>", "id": "cip-133/id:nft/posters/1" },
+  "requestedAt": "<a minute ago>",
+  "executeBefore": "<tomorrow>",
+  "inputHoldingCids": ["<holding contract id>"],
+  "meta": { "values": {} }
+}
+```
+
+Ask the registry for its transfer factory, the contract that carries out transfers:
+
+```http
+POST /registry/transfer-instruction/v2/transfer-factory
+
+{
+  "choiceArguments": {
+    "transfer": "<transfer>",
+    "actors": ["<alice>"],
+    "extraArgs": { "context": { "values": {} }, "meta": { "values": {} } }
+  },
+  "excludeDebugFields": true
+}
+```
+
+The answer holds `factoryId`, `transferKind` and `choiceContext`, which has the same two fields as
+above. `transferKind` tells the user what will happen: `offer` means that the receiver must accept,
+`direct` that the transfer completes at once. Submit it:
+
+```http
+POST /v2/commands/submit-and-wait-for-transaction
+
+{
+  "commands": {
+    "commandId": "<a new id for this action>",
+    "userId": "<ledger user>",
+    "actAs": ["<alice>"],
+    "commands": [
+      {
+        "ExerciseCommand": {
+          "templateId": "#splice-api-token-transfer-instruction-v2:Splice.Api.Token.TransferInstructionV2:TransferFactory",
+          "contractId": "<factoryId>",
+          "choice": "TransferFactory_Transfer",
+          "choiceArgument": {
+            "transfer": "<transfer>",
+            "actors": ["<alice>"],
+            "extraArgs": { "context": "<choiceContextData>", "meta": { "values": {} } }
+          }
+        }
+      }
+    ],
+    "disclosedContracts": "<disclosedContracts>"
+  }
+}
+```
+
+After an `offer` the item is still the sender's, as a new, locked holding with a new contract id.
+The receiver finds the instruction and accepts it as above. Follow an item by its instrument id: its
+contract id changes with every transfer, lock and content change.
+
+A registry with other templates may let only some of its items use the transfer API. Its answer to
+the factory request decides. Show the registry's `error` text when it refuses.
+
+## Burn an item
+
+A burn is a transfer to the token standard's burn account. Use the requests above, with this
+receiver:
+
+```json
+{ "owner": null, "provider": null, "id": "cip-112/burn" }
+```
+
+It works for transferable and soulbound items, if the registry accepts burns. The reference
+completes it at once. It refuses with
+`400 {"error":"choiceArguments.transfer.receiver: this registry does not accept burns"}` if its
+rules do not accept them. A burn cannot be undone and the registry never issues the id again, so ask
+the user to confirm.
+
+## Pay for an item
+
+In a settlement against payment, the buyer makes two allocations: one that sends the payment, and
+one that receives the item. The second is an `AllocationFactory_Allocate` with no input holding. It
+names the item only by its instrument id. It does not say whether the item is revocable or
+soulbound, or what its content is, and the buyer's participant sees neither the item nor the
+seller's allocation. So before the user allocates the payment:
+
+1. Get the item's current holding from the seller or the venue, as a created event with its blob,
+   and [verify it](#verify-an-item-that-someone-shows-you).
+2. Show the user the name and image from `holdingView`, and whether `nftView.revocable` is `true`.
+   The mode and `revocable` of an item never change, but its content can.
+3. Prefer a holding that the seller has already allocated: its `lock` is set. In the reference, the
+   registry cannot change the content of a locked item, unless the lock has an `expiresAt` that has
+   passed. If the allocation is withdrawn or cancelled, the item is unlocked and its content can
+   change again.
+
+The user also relies on the executor: the ledger does not stop it from settling the payment without
+the item. Show who the executors are.
+
+If the item is not locked yet, tell the user that the registry can still change its content before
+the settlement.
+
+## When a context is stale
+
+A registry replaces its rules contract when it declares a collection or changes its settings. A
+context or factory fetched before that then names an archived contract, and the submission fails
+with status `404` and a code such as `LOCAL_VERDICT_INACTIVE_CONTRACTS` or `CONTRACT_NOT_FOUND`.
+Fetch the context just before you submit. On such an error:
+
+1. Read the item or instruction again. If it is gone, somebody already moved, accepted or withdrew
+   it: stop.
+2. Fetch a new context or factory and submit once more, with a new command id.
+
+## Safety checks
+
+`Holding`, `Nft` and `TransferInstruction` are open interfaces. Anyone can write a template that
+implements them, names a well-known registry, and makes the user's party an observer. So for each
+contract:
+
+- **Check the signatories.** `signatories` in the created event must contain `instrumentId.admin`.
+  For a registry that you know, also require the operators it publishes. The ledger sets this field;
+  a template cannot forge it.
+- **Check the template.** For a registry that you know, compare the package id in `templateId` with
+  the template ids it publishes. For the reference these are in the
+  [README](../README.md#packages-and-package-ids).
+- **Check the factory before you exercise it.** Its code runs with the user's authority. Its
+  `templateId` must be one that you trust, and it must belong to the item's registry.
+- **Use the disclosed contracts only from the registry's own server**, and do not base a decision on
+  the `debug` fields, which nothing verifies.
+
+[TRUST-BOUNDARY.md](../TRUST-BOUNDARY.md) says what the ledger guarantees, what rests on the
+registry and its operators, and what the registry server can get wrong.
+
+## Verify an item that someone shows you
+
+An owner can prove an item to a party that cannot see it. The owner sends the holding's created
+event with its blob (`"includeCreatedEventBlob": true` in the query). The verifier exercises
+`Nft_PublicFetch` with the blob as a disclosed contract:
+
+```http
+POST /v2/commands/submit-and-wait-for-transaction
+
+{
+  "commands": {
+    "commandId": "<a new id for this action>",
+    "userId": "<ledger user>",
+    "actAs": ["<verifier>"],
+    "commands": [
+      {
+        "ExerciseCommand": {
+          "templateId": "#fairmint-placeholder-splice-api-token-non-fungible-v1:Splice.Api.Token.NonFungible.V1:Nft",
+          "contractId": "<holding contract id>",
+          "choice": "Nft_PublicFetch",
+          "choiceArgument": { "actors": ["<verifier>"] }
+        }
+      }
+    ],
+    "disclosedContracts": [
+      {
+        "templateId": "<holding templateId>",
+        "contractId": "<holding contract id>",
+        "createdEventBlob": "<holding blob>",
+        "synchronizerId": "<synchronizer id>"
+      }
+    ]
+  },
+  "transactionFormat": {
+    "eventFormat": {
+      "filtersByParty": {
+        "<verifier>": {
+          "cumulative": [
+            { "identifierFilter": { "WildcardFilter": { "value": { "includeCreatedEventBlob": false } } } }
+          ]
+        }
+      },
+      "verbose": true
+    },
+    "transactionShape": "TRANSACTION_SHAPE_LEDGER_EFFECTS"
+  }
+}
+```
+
+The `ExercisedEvent` in the answer has an `exerciseResult` with `holdingView`, `nftView` and
+`signatories`, computed by the ledger from the contract. Accept the item when:
+
+- the registry you expect is `holdingView.instrumentId.admin` and is among the signatories, with
+  every operator you require;
+- the template id is one that the registry publishes;
+- the amount is 1, the owner is set and the instrument id has the form above.
+
+[`src/evidence/public-fetch.ts`](../reference-registry/src/evidence/public-fetch.ts) makes the first
+and third check in TypeScript, and `publicFetchProblems` in `NftProfileUtils` in Daml.
+
+The verifier's participant needs the item's packages. The check fails if the contract is no longer
+active, it needs the participants of the item's signatories to be online, and those signatories see
+who checked.
+
+## Follow items in an index
+
+An index sees only what its party may see. There is no public feed of items or owners. Run the index
+as the registry, an operator or an owner.
+
+Start from the active contracts at one offset and continue with `POST /v2/updates` from that offset.
+Key items by `(instrumentId.admin, instrumentId.id)`. The registry reports each created or archived
+holding in exactly one `EventLog_HoldingsChange`, which tells you why it changed:
+
+```http
+POST /v2/updates
+
+{
+  "beginExclusive": "<offset>",
+  "endInclusive": "<later offset>",
+  "updateFormat": {
+    "includeTransactions": {
+      "transactionShape": "TRANSACTION_SHAPE_LEDGER_EFFECTS",
+      "eventFormat": {
+        "filtersByParty": {
+          "<alice>": {
+            "cumulative": [
+              {
+                "identifierFilter": {
+                  "InterfaceFilter": {
+                    "value": {
+                      "interfaceId": "#splice-api-token-transfer-events-v2:Splice.Api.Token.TransferEventsV2:EventLog",
+                      "includeInterfaceView": false,
+                      "includeCreatedEventBlob": false
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "verbose": true
+      }
+    }
+  }
+}
+```
+
+Each `ExercisedEvent` with choice `EventLog_HoldingsChange` has a `choiceArgument` with the account,
+the holdings it lost (`inputHoldingCids`) and gained (`outputHoldingCids`), and `transferLegSides`:
+
+| `transferLegSides`                         | What happened                                                                   |
+| ------------------------------------------ | ------------------------------------------------------------------------------- |
+| Received from `cip-112/mint`               | The item was issued to this account                                             |
+| Sent to, or received from, another account | The item moved                                                                  |
+| Sent to `cip-112/burn`                     | The item was burned or revoked                                                  |
+| Empty                                      | The item stayed: it was locked or unlocked, or its content or operators changed |
+
+The reason, if there is one, is under `splice.lfdecentralizedtrust.org/reason` in the `meta` of a
+transfer leg or of `extraArgs`. An event proves nothing by itself: anyone can write a template that
+emits one. Trust it only when the exercised contract is the registry's.
+
+## Example wallet
+
+[`reference-registry/wallets/da-wallet-sdk`](../reference-registry/wallets/da-wallet-sdk/README.md)
+finds, accepts and transfers items with Digital Asset's wallet SDK instead of direct requests. The
+`Wallet` class in
+[`reference-registry/src/evidence/runner.ts`](../reference-registry/src/evidence/runner.ts) makes
+the same requests with `fetch` alone.

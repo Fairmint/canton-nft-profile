@@ -1,0 +1,26 @@
+sdk-version: 3.4.10
+# Reference implementation of the Canton NFT Profile on Token Standard V2 (CIP-0133): one registry
+# for transferable and soulbound items. Items move and burn through the CIP-0112 (V2) and CIP-0056
+# (V1) token-standard interfaces, are issued as mint offers a wallet accepts through them, and are
+# revoked or updated through the registry's own choices.
+name: NftProfileReference-v01
+source: daml
+version: 0.1.0
+dependencies:
+  - daml-prim
+  - daml-stdlib
+data-dependencies:
+  - ../libs/splice/daml/dars/splice-api-token-metadata-v1-1.0.0.dar
+  - ../libs/splice/daml/dars/splice-api-token-holding-v1-1.0.0.dar
+  - ../libs/splice/daml/dars/splice-api-token-holding-v2-1.0.0.dar
+  - ../libs/splice/daml/dars/splice-api-token-transfer-instruction-v1-1.0.0.dar
+  - ../libs/splice/daml/dars/splice-api-token-transfer-instruction-v2-1.0.0.dar
+  - ../libs/splice/daml/dars/splice-api-token-transfer-events-v2-1.0.0.dar
+  - ../libs/splice/daml/dars/splice-api-token-allocation-v2-1.0.0.dar
+  - ../libs/splice/daml/dars/splice-api-token-allocation-instruction-v2-1.0.0.dar
+  - ../libs/splice/daml/dars/splice-token-standard-utils-2.0.0.dar
+  - ../NftProfileApi/.daml/dist/fairmint-placeholder-splice-api-token-non-fungible-v1-0.0.1.dar
+  - ../NftProfileUtils/.daml/dist/NftProfileUtils-v01-0.1.0.dar
+codegen:
+  js:
+    output-directory: ../generated/js

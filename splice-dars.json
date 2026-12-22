@@ -1,0 +1,42 @@
+{
+  "spliceRef": "398919a5b13479877fd61587003ba7a4ba00091b",
+  "requiredDars": [
+    {
+      "file": "splice-api-token-allocation-instruction-v2-1.0.0.dar",
+      "sha256": "31de6be30385936105b24c8ea544bb25f6eede0d0c008154a11462bb6d14a17b"
+    },
+    {
+      "file": "splice-api-token-allocation-v2-1.0.0.dar",
+      "sha256": "e349d3a1952cdd52ed55333bef35e9ba40e6e0379521d65556c6aa2f50d9a1fd"
+    },
+    {
+      "file": "splice-api-token-holding-v1-1.0.0.dar",
+      "sha256": "ef75f8eb41a65810221784fdb78bb9dfac7cb22245aba14fa7cb7f69c34e0175"
+    },
+    {
+      "file": "splice-api-token-holding-v2-1.0.0.dar",
+      "sha256": "f044b34d7a28c2b6c8a540af720297d55450a889b451dc4eed64a9914f1d6b00"
+    },
+    {
+      "file": "splice-api-token-metadata-v1-1.0.0.dar",
+      "sha256": "455eb160cb5abd4ae9918a6fbb9dad471f721adda39f0e5c76feef08d05637fc"
+    },
+    {
+      "file": "splice-api-token-transfer-events-v2-1.0.0.dar",
+      "sha256": "9a1ebe5aece0a7f1a49069fd7aba0ced92c4ae94e5e3d49cdb097733a87dddbc"
+    },
+    {
+      "file": "splice-api-token-transfer-instruction-v1-1.0.0.dar",
+      "sha256": "e4c73aa7ae73fb2fc330b938ffb99f568792321640ba4b9472902aa8d742c994"
+    },
+    {
+      "file": "splice-api-token-transfer-instruction-v2-1.0.0.dar",
+      "sha256": "720e766456b33abdd26bfc21e54d19413559f0a7ee52000e12d3b6c308199faa"
+    },
+    {
+      "file": "splice-token-standard-utils-2.0.0.dar",
+      "sha256": "60cd68514b48efacea343722c3692436f300d2e33f98d9e5bc0673347961aca0"
+    }
+  ],
+  "syncAdminProtos": false
+}

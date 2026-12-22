@@ -1,0 +1,331 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- | Helpers for templates that implement the Canton NFT Profile on Token
+-- Standard V2 (CIP-0133). Section numbers refer to that CIP.
+--
+-- Every check returns the list of problems it found rather than a `Bool`, so a
+-- template can use `null (...)` in its `ensure` clause and a choice can report
+-- the reason with `requireNoProblems`.
+module Nft.Profile.Utils
+  ( -- * Namespace
+    profileNamespace
+  , nftIdNamespace
+
+    -- * Instrument ids (section 3)
+  , nftInstrumentIdText
+  , nftInstrumentId
+  , parseNftInstrumentIdText
+  , collectionIdProblems
+  , tokenIdProblems
+  , instrumentIdPrivacyProblems
+
+    -- * Metadata keys (section 7)
+  , nftNameKey
+  , nftDescriptionKey
+  , nftImageKey
+  , nftUriKey
+  , nftContentHashKey
+  , nftConfidentialityRefKey
+  , definedNftMetaKeys
+  , nftMetaProblems
+
+    -- * Holdings (sections 3 and 4)
+  , nftHoldingProblems
+  , nftViewProblems
+  , transferPreservesProblems
+  , contentChangeProblems
+
+    -- * Verification of a shared item (sections 3 and 9)
+  , publicFetchProblems
+
+    -- * Events (section 5)
+  , logNftRevoke
+  , logNftContentChange
+
+    -- * Reporting
+  , requireNoProblems
+  ) where
+
+import DA.Action (unless)
+import DA.List (dedup, sort)
+import DA.Optional (fromOptional, isNone, isSome)
+import DA.Text qualified as T
+import DA.TextMap qualified as TextMap
+
+import Splice.Api.Token.MetadataV1
+import Splice.Api.Token.HoldingV2 (Account, HoldingView, InstrumentId (..))
+import Splice.Api.Token.HoldingV2 qualified as HoldingV2
+import Splice.Api.Token.TransferEventsV2 qualified as TransferEventsV2
+import Splice.Api.Token.NonFungible.V1
+import Splice.TokenStandard.Utils (accountParties, burnAccount, logHoldingsChange, reasonToMeta)
+
+
+-- Namespace
+------------
+
+-- | The prefix of every metadata key and instrument id this profile defines:
+-- `cip-133/`, the CIP's own number written as CIP-0112 writes `cip-112/`
+-- (CIP-0133, "The metadata key prefix").
+profileNamespace : Text
+profileNamespace = "cip-133/"
+
+-- | The prefix of a conforming instrument id: `cip-133/id:nft/`.
+nftIdNamespace : Text
+nftIdNamespace = profileNamespace <> "id:nft/"
+
+
+-- Instrument ids
+-----------------
+
+-- | `cip-133/id:nft/<collectionId>/<tokenId>`. Does not validate its
+-- arguments: check them with `collectionIdProblems` and `tokenIdProblems`
+-- first. A `/` in the collection id is not detectable afterwards, since the id
+-- of collection @a/b@ and token @1@ is the id of collection @a@ and token
+-- @b/1@.
+nftInstrumentIdText : Text -> Text -> Text
+nftInstrumentIdText collectionId tokenId =
+  nftIdNamespace <> collectionId <> "/" <> tokenId
+
+-- | The instrument id of an item of a registry.
+nftInstrumentId : Party -> Text -> Text -> InstrumentId
+nftInstrumentId admin collectionId tokenId = InstrumentId with
+  admin
+  id = nftInstrumentIdText collectionId tokenId
+
+-- | Split a conforming `instrumentId.id` into its collection id and token id.
+-- The id splits at the first `/` after the prefix, since a collection id
+-- contains no `/` and a token id may.
+parseNftInstrumentIdText : Text -> Optional (Text, Text)
+parseNftInstrumentIdText idText = do
+  rest <- T.stripPrefix nftIdNamespace idText
+  (collectionId, tokenId) <- splitOnFirst "/" rest
+  if null (collectionIdProblems collectionId) && null (tokenIdProblems tokenId)
+    then Some (collectionId, tokenId)
+    else None
+
+-- | Split at the first occurrence of a separator, if there is one.
+splitOnFirst : Text -> Text -> Optional (Text, Text)
+splitOnFirst separator text = case T.splitOn separator text of
+  first :: rest@(_ :: _) -> Some (first, T.intercalate separator rest)
+  _ -> None
+
+-- | A collection id MUST be non-empty and MUST NOT contain `/`.
+collectionIdProblems : Text -> [Text]
+collectionIdProblems collectionId =
+  [ "collectionId: must be non-empty" | T.isEmpty collectionId ] <>
+  [ "collectionId: must not contain '/'" | "/" `T.isInfixOf` collectionId ]
+
+-- | A token id MUST be non-empty. It MAY contain `/`.
+--
+-- An instrument id reaches everyone the item is shared with, and it is public if
+-- the registry lists the item. So a token id MUST NOT contain personal data or an
+-- identifier of a holder or account (section 3, "Identifier privacy"): a
+-- membership is not named after its member. This function cannot check that; see
+-- `instrumentIdPrivacyProblems` for the part the ledger can.
+tokenIdProblems : Text -> [Text]
+tokenIdProblems tokenId =
+  [ "tokenId: must be non-empty" | T.isEmpty tokenId ]
+
+-- | The full party id of an account's owner or provider in an `instrumentId.id`,
+-- which section 3 ("Identifier privacy") forbids. Passing this check does not
+-- show that an id is free of personal data: a name, an account number, a party
+-- hint alone or an encoded party id is not found, and avoiding them is the
+-- registry's duty.
+--
+-- Call it when an item is issued, with the account that receives it. Do not
+-- call it in a holding's `ensure` clause: an item may later reach a party its id
+-- names, and must stay usable.
+instrumentIdPrivacyProblems : Account -> Text -> [Text]
+instrumentIdPrivacyProblems account idText =
+  [ "instrumentId.id: must not contain the party id of the account's " <> role
+  | (role, Some party) <- [("owner", account.owner), ("provider", account.provider)]
+  , partyToText party `T.isInfixOf` idText ]
+
+
+-- Metadata keys
+----------------
+
+-- | Required. Display name of the item.
+nftNameKey : Text
+nftNameKey = profileNamespace <> "nft-name"
+
+-- | Optional. Short description.
+nftDescriptionKey : Text
+nftDescriptionKey = profileNamespace <> "nft-description"
+
+-- | Recommended. URI of a rendering.
+nftImageKey : Text
+nftImageKey = profileNamespace <> "nft-image"
+
+-- | Recommended. URI of a metadata document (ERC-721 metadata JSON schema
+-- recommended).
+nftUriKey : Text
+nftUriKey = profileNamespace <> "nft-uri"
+
+-- | Optional. Hash of the document or asset: an algorithm, `:`, and hex
+-- (`sha256:<64 hex digits>`).
+nftContentHashKey : Text
+nftContentHashKey = profileNamespace <> "nft-content-hash"
+
+-- | Optional. Opaque reference to access-controlled off-ledger content.
+nftConfidentialityRefKey : Text
+nftConfidentialityRefKey = profileNamespace <> "nft-confidentiality-ref"
+
+-- | The `cip-133/nft-*` keys this version of the profile defines.
+definedNftMetaKeys : [Text]
+definedNftMetaKeys =
+  [ nftNameKey
+  , nftDescriptionKey
+  , nftImageKey
+  , nftUriKey
+  , nftContentHashKey
+  , nftConfidentialityRefKey
+  ]
+
+-- | Problems with a holding's `meta` under section 7: the name is required,
+-- the defined keys are non-empty (except the description, which is free text),
+-- the content hash is well formed, and no undefined `cip-133/nft-*` key is
+-- written (they are reserved for later versions of the profile). Keys under
+-- other prefixes are not checked.
+nftMetaProblems : Metadata -> [Text]
+nftMetaProblems (Metadata values) =
+    [ "meta: " <> nftNameKey <> " is required" | isNone (TextMap.lookup nftNameKey values) ] <>
+    [ "meta: " <> key <> " must be non-empty"
+    | (key, value) <- TextMap.toList values, key `elem` definedNftMetaKeys, key /= nftDescriptionKey, T.isEmpty value ] <>
+    [ "meta: " <> key <> " is reserved for later versions of the profile"
+    | (key, _) <- TextMap.toList values
+    , T.isPrefixOf (profileNamespace <> "nft-") key
+    , key `notElem` definedNftMetaKeys ] <>
+    optional [] contentHashProblems (TextMap.lookup nftContentHashKey values)
+
+contentHashProblems : Text -> [Text]
+contentHashProblems value =
+  let (algorithm, hex) = fromOptional (value, "") (splitOnFirst ":" value)
+      problem = "meta: " <> nftContentHashKey <> " must be <algorithm>:<hex>, such as sha256:<64 hex digits>"
+  in if T.isEmpty algorithm || T.isEmpty hex
+       || not (all (`elem` T.explode "abcdefghijklmnopqrstuvwxyz0123456789-") (T.explode algorithm))
+       || not (all (`elem` T.explode "0123456789abcdefABCDEF") (T.explode hex))
+       || (algorithm == "sha256" && T.length hex /= 64)
+     then [problem]
+     else []
+
+
+-- Holdings
+-----------
+
+-- | Problems with a holding's view under sections 3, 4 and 7: a regular
+-- account with an owner, an amount of exactly `1.0`, a conforming instrument
+-- id, and valid `meta`.
+nftHoldingProblems : HoldingView -> [Text]
+nftHoldingProblems holding =
+  [ "amount: must be 1.0" | holding.amount /= 1.0 ] <>
+  [ "account.owner: must be set" | isNone holding.account.owner ] <>
+  [ "instrumentId.id: must have the form " <> nftIdNamespace <> "<collectionId>/<tokenId>"
+  | isNone (parseNftInstrumentIdText holding.instrumentId.id) ] <>
+  nftMetaProblems holding.meta
+
+-- | Problems with an item's `Nft` view: a replacement names another item in
+-- `supersedes` (section 6), never itself.
+nftViewProblems : InstrumentId -> NftView -> [Text]
+nftViewProblems instrumentId nft =
+  [ "supersedes: an item cannot supersede itself" | nft.supersedes == Some instrumentId ]
+
+-- | What a transfer, lock or unlock MUST keep (sections 3 and 7): the
+-- instrument id, the amount, `meta`, and the `Nft` view.
+transferPreservesProblems : (HoldingView, NftView) -> (HoldingView, NftView) -> [Text]
+transferPreservesProblems (before, nftBefore) (after, nftAfter) =
+  [ "instrumentId: must not change" | before.instrumentId /= after.instrumentId ] <>
+  [ "amount: must not change" | before.amount /= after.amount ] <>
+  [ "meta: must not change" | before.meta /= after.meta ] <>
+  [ "Nft view: must not change" | nftBefore /= nftAfter ]
+
+-- | What a content change MUST keep (section 7): the instrument id, mode,
+-- uniqueness, `revocable`, `supersedes` and account, and the holding before it
+-- MUST be unlocked.
+contentChangeProblems : (HoldingView, NftView) -> (HoldingView, NftView) -> [Text]
+contentChangeProblems (before, nftBefore) (after, nftAfter) =
+  [ "lock: the content of a locked holding cannot change" | isSome before.lock ] <>
+  [ "lock: a content change must not lock the holding" | isSome after.lock ] <>
+  [ "instrumentId: must not change" | before.instrumentId /= after.instrumentId ] <>
+  [ "account: must not change" | before.account /= after.account ] <>
+  [ "amount: must not change" | before.amount /= after.amount ] <>
+  [ "mode: must not change" | nftBefore.mode /= nftAfter.mode ] <>
+  [ "uniqueness: must not change" | nftBefore.uniqueness /= nftAfter.uniqueness ] <>
+  [ "revocable: must not change" | nftBefore.revocable /= nftAfter.revocable ] <>
+  [ "supersedes: must not change" | nftBefore.supersedes /= nftAfter.supersedes ]
+
+
+-- Verification
+---------------
+
+-- | Problems a verifier finds in the result of `Nft_PublicFetch` (section 3,
+-- "Verification"): the item's registry is the expected one and signed the
+-- holding, every other party the verifier requires (typically the operator
+-- parties the registry publishes) signed it too, and the holding conforms.
+-- The registry's signature is always required: `Holding` and `Nft` are open
+-- interfaces, so anyone can write a template whose views name a registry.
+publicFetchProblems : Party -> [Party] -> Nft_PublicFetchResult -> [Text]
+publicFetchProblems expectedAdmin requiredSignatories result =
+  [ "instrumentId.admin: is not the expected registry"
+  | result.holdingView.instrumentId.admin /= expectedAdmin ] <>
+  [ "signatories: " <> show party <> " did not sign the holding"
+  | party <- dedup (expectedAdmin :: requiredSignatories), party `notElem` result.signatories ] <>
+  nftHoldingProblems result.holdingView
+
+
+-- Events
+---------
+
+-- | Report a revocation as a burn of the item, with a reason (sections 5 and
+-- 6). Call it in the transaction that archives `holdingCid`.
+logNftRevoke
+  : ContractId TransferEventsV2.EventLog -> ContractId HoldingV2.Holding -> HoldingView -> Text
+  -> Update ()
+logNftRevoke eventLogCid holdingCid holding reason = do
+  let admin = holding.instrumentId.admin
+  logHoldingsChange eventLogCid TransferEventsV2.EventLog_HoldingsChange with
+    admin
+    account = holding.account
+    inputHoldingCids = [holdingCid]
+    transferLegSides =
+      [ TransferEventsV2.TransferLegSide with
+          transferLegId = "revoke"
+          side = TransferEventsV2.SenderSide
+          otherside = burnAccount
+          amount = holding.amount
+          instrumentId = holding.instrumentId.id
+          meta = emptyMetadata
+      ]
+    outputHoldingCids = []
+    observers = accountParties admin holding.account
+    extraArgs = ExtraArgs with
+      context = emptyChoiceContext
+      meta = reasonToMeta reason emptyMetadata
+
+-- | Report a content change: the old holding is replaced by the new one in the
+-- same account, with no transfer (sections 5 and 7).
+logNftContentChange
+  : ContractId TransferEventsV2.EventLog -> Party -> Account
+  -> ContractId HoldingV2.Holding -> ContractId HoldingV2.Holding -> Text
+  -> Update ()
+logNftContentChange eventLogCid admin account oldCid newCid reason =
+  logHoldingsChange eventLogCid TransferEventsV2.EventLog_HoldingsChange with
+    admin
+    account
+    inputHoldingCids = [oldCid]
+    transferLegSides = []
+    outputHoldingCids = [newCid]
+    observers = accountParties admin account
+    extraArgs = ExtraArgs with
+      context = emptyChoiceContext
+      meta = reasonToMeta reason emptyMetadata
+
+
+-- Reporting
+------------
+
+-- | Abort with every problem found, if there is any.
+requireNoProblems : CanAbort m => Text -> [Text] -> m ()
+requireNoProblems context problems =
+  unless (null problems) $
+    abort (context <> ": " <> T.intercalate "; " (sort problems))

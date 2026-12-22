@@ -1,0 +1,968 @@
+-- | The conformance suite against a small registry written for this purpose, with one defect at a
+-- time. The registry has transfers, allocations, burns, revocation and content changes, shares no
+-- code with the reference, and passes the suite without a defect. For each defect the test names the
+-- check that must fail and a part of its message. The registry also has variants that break no rule,
+-- which the suite must accept.
+module NftConformance.TestSuiteDefects where
+
+import DA.Action (unless, when, (<=<))
+import DA.Assert ((===))
+import DA.Foldable (forA_)
+import DA.List (sort)
+import DA.Map qualified as Map
+import DA.Optional (catOptionals, fromSomeNote, isNone, isSome, optionalToList)
+import DA.Text qualified as T
+import DA.TextMap qualified as TextMap
+import DA.Time (addRelTime, days, hours)
+
+import Daml.Script
+
+import Splice.Api.Token.MetadataV1
+import Splice.Api.Token.HoldingV2 qualified as V2
+import Splice.Api.Token.TransferInstructionV2 qualified as V2
+import Splice.Api.Token.TransferEventsV2 qualified as TransferEventsV2
+import Splice.Api.Token.AllocationV2 qualified as AllocationV2
+import Splice.Api.Token.AllocationInstructionV2 qualified as AllocationInstructionV2
+import Splice.Api.Token.NonFungible.V1
+import Splice.TokenStandard.Utils
+  ( accountParties
+  , basicAccount
+  , burnAccount
+  , eventLog_holdingsChangeDefaultImpl
+  , logBurn
+  , logMergeSplit
+  , logMint
+  , logTransfer
+  , mintAccount
+  , publicFetchDefaultImpl
+  )
+
+import Nft.Profile.Utils
+import Nft.Profile.Conformance
+
+import NftConformance.TestSuiteMutants (expectConforms, expectFailed, expectWarned, resultOf, withOtherIds)
+
+
+-- The registry
+---------------
+
+-- | What the registry does differently from a correct one, if anything.
+data Variant
+  = Correct
+    -- Defects:
+  | CopiesOnMint
+    -- ^ A mint also gives the registry a holding of the item.
+  | CopiesOnTransfer
+    -- ^ So does a completed transfer.
+  | CopiesAsToken
+    -- ^ A mint also gives the registry a holding of the item that does not implement `Nft`.
+  | CopiesOnLateWithdrawal
+    -- ^ The withdrawal of an allocation after its settlement deadline copies the item.
+  | LosesOnLateWithdrawal
+    -- ^ Such a withdrawal burns the item.
+  | LosesOnLateWithdrawalOnly
+    -- ^ So it does, in a registry that also refuses the executors' cancel.
+  | CopiesForCoActors
+    -- ^ An accept or a transfer that a third party joins copies the item.
+  | CopiesTransfersForCoActors
+    -- ^ Only such a transfer does.
+  | MovesForCoActors
+    -- ^ The item of a mint offer that a third party accepts too goes to that party.
+  | AnyoneAllocates
+  | AnyoneSettles
+  | AnyoneEndsAllocations
+  | AnyoneEndsTransfers
+    -- ^ Anyone accepts, rejects and withdraws a pending transfer.
+  | AllocatesFractions
+  | AllocatesTwoInputs
+  | SettlesOneSidedBatch
+    -- ^ A batch settles without the receiver's allocation.
+  | SettlesLate
+  | ChangesAllocatedItems
+    -- ^ The content of an item locked for an allocation changes.
+  | MovesSoulboundToSelf
+  | NamesAnotherInstrument
+    -- ^ The events of transfers name an item that does not exist.
+  | RevokesWithTheOwner
+    -- ^ A revocation needs the owner's authority.
+  | TakesAnyHolding
+    -- ^ A transfer and an allocation do not check whose item they use.
+  | SpendsLocked
+    -- ^ Nor whether it is locked.
+  | CopiesLockedOnRefusal
+    -- ^ A transfer of a locked item has the result Failed, and copies the item.
+  | CompletesNothing
+    -- ^ A transfer by both accounts' parties is reported as completed, and moves nothing.
+  | AnyExecutorSettles
+    -- ^ One of several executors settles alone.
+  | SenderSettles
+    -- ^ The sender of a leg settles too.
+  | RegistrySettles
+    -- ^ So does the registry.
+  | ExecutorSettlesAlone
+    -- ^ The executors settle one allocation by itself, which burns its item.
+  | WithdrawsCommitted
+    -- ^ The authorizer withdraws a committed allocation at any time.
+  | LosesOnLateCancel
+    -- ^ The cancel of an allocation after its settlement deadline burns the item.
+  | SecondStepLate
+    -- ^ As `AcceptsTransfersFirst`, and the receiver's accept does not check the deadline.
+  | ApprovesLate
+    -- ^ As `ApprovesAcceptance`, and the registry's accept does not check the deadline.
+  | RevokesToRegistry
+    -- ^ A revocation gives the item to the registry.
+  | BurnsToRegistry
+    -- ^ So does a burn.
+  | RejectKeeps
+    -- ^ So does the rejection of a mint offer.
+  | FactoryMintMoves
+    -- ^ A mint of an existing item through the transfer factory takes it from its owner.
+  | ProviderAccount
+    -- ^ An item is issued to another account of its receiver, with the registry as provider.
+  | SelfReportedMint
+    -- ^ A mint is reported as a holding replaced by itself.
+    -- No defects:
+  | ApprovesAcceptance
+    -- ^ The receiver's accept leaves a pending instruction that the registry accepts.
+  | AcceptsTransfersFirst
+    -- ^ The registry accepts a pending transfer before its receiver does.
+  | ToleratesCoActors
+    -- ^ The right parties must act, and others may join them.
+  | KeepsExpiredLocks
+    -- ^ Locks expire a day after the item was locked, and a withdrawal or rejection after that
+    -- leaves the expired lock on the item.
+  | RefusesWithdrawal
+    -- ^ Only the executors end an allocation.
+  | EmptyDescription
+    -- ^ The items have an empty description.
+  | MintsTokensToo
+    -- ^ A mint also gives the registry two holdings of an ordinary token of its own.
+  | LocksVisible
+    -- ^ The parties to a pending transfer or a settlement see the locked item.
+  | RewardsOwner
+    -- ^ A mint also gives the item's owner an ordinary token.
+  | BurnReceipt
+    -- ^ So does a burn.
+  | LateAcceptFails
+    -- ^ An accept after the deadline ends the transfer, with the result Failed.
+  | CoActorFails
+    -- ^ So does an accept that a third party joins.
+  | RegistryMayReject
+    -- ^ The registry may reject too, and `availableActions` says so.
+  | BurnsByAllocation
+    -- ^ Owners burn with an allocation, and not with a transfer.
+  | TwoStepWithdrawal
+    -- ^ The registry confirms the withdrawal of an allocation.
+  | KnownReceivers
+    -- ^ A receiver that had the item before gets it back at once.
+  | ShortOnly
+    -- ^ A transfer runs for an hour at most.
+  | NoLockPending
+    -- ^ A pending transfer does not lock the item.
+  deriving (Eq, Show)
+
+template Item
+  with
+    admin : Party
+    holding : V2.HoldingView
+    nft : NftView
+    lockedAt : Time
+      -- ^ For the lock's `expiresAfter`, if the item has a lock.
+    seenBy : [Party]
+      -- ^ For `LocksVisible`.
+    known : [Party]
+      -- ^ For `KnownReceivers`.
+  where
+    signatory admin
+    observer accountParties admin holding.account, seenBy
+
+    interface instance V2.Holding for Item where
+      view = holding
+
+    interface instance Nft for Item where
+      view = nft
+
+-- | A holding of the registry that does not implement `Nft`.
+template Token
+  with
+    admin : Party
+    holding : V2.HoldingView
+  where
+    signatory admin
+    observer accountParties admin holding.account
+
+    interface instance V2.Holding for Token where
+      view = holding
+
+-- | The registry's factories, event log and issuing choices.
+template SmallRegistry
+  with
+    admin : Party
+    nft : NftView
+    variant : Variant
+  where
+    signatory admin
+
+    interface instance TransferEventsV2.EventLog for SmallRegistry where
+      view = TransferEventsV2.EventLogView with admin; meta = emptyMetadata
+      eventLog_holdingsChangeImpl = eventLog_holdingsChangeDefaultImpl admin
+
+    nonconsuming choice SmallRegistry_Offer : ContractId V2.TransferInstruction
+      with
+        transfer : V2.Transfer
+        content : Metadata
+      controller admin
+      do
+        toInterfaceContractId <$> create PendingTransfer with
+          admin; transfer; nft; variant; registryCid = self; content = Some content; accepted = False
+
+    nonconsuming choice SmallRegistry_Update : ContractId V2.Holding
+      with
+        itemCid : ContractId Item
+        newMeta : Metadata
+      controller admin
+      do
+        item <- fetch itemCid
+        assertMsg "the item is locked" $ case item.holding.lock of
+          None -> True
+          Some lock -> variant == ChangesAllocatedItems && lock.context == Some "allocation"
+        archive itemCid
+        newCid <- toInterfaceContractId <$> create item with holding = item.holding with meta = newMeta
+        logNftContentChange (toInterfaceContractId self) admin item.holding.account
+          (toInterfaceContractId itemCid) newCid "new content"
+        pure newCid
+
+    nonconsuming choice SmallRegistry_Revoke : ()
+      with
+        itemCid : ContractId Item
+        reason : Text
+        owner : Optional Party
+          -- ^ Only for `RevokesWithTheOwner`.
+      controller admin :: optionalToList owner
+      do
+        item <- fetch itemCid
+        when (variant == RevokesWithTheOwner) $
+          assertMsg "the owner must agree" (owner == item.holding.account.owner)
+        logNftRevoke (toInterfaceContractId self) (toInterfaceContractId itemCid) item.holding reason
+        archive itemCid
+        when (variant == RevokesToRegistry) $ copyItem self item
+
+    interface instance V2.TransferFactory for SmallRegistry where
+      view = V2.TransferFactoryView with admin; meta = emptyMetadata
+      transferFactory_transferExtraObservers _ = []
+      transferFactory_publicFetchImpl = publicFetchDefaultImpl this
+      transferFactory_transferImpl self arg = do
+        let transfer = arg.transfer
+            registryCid = coerceContractId self : ContractId SmallRegistry
+            eventLogCid = toInterfaceContractId @TransferEventsV2.EventLog registryCid
+            senderParties = accountParties admin transfer.sender
+            receiverParties = accountParties admin transfer.receiver
+            includesAll = all (`elem` arg.actors)
+            bothAct = sort arg.actors == sort (senderParties <> receiverParties)
+              || toleratesCoActors variant && includesAll (senderParties <> receiverParties)
+            toSelf = transfer.sender == transfer.receiver && variant == MovesSoulboundToSelf
+        assertMsg "actors" $ variant == FactoryMintMoves && transfer.sender == mintAccount || bothAct || sort arg.actors == sort senderParties
+          || toleratesCoActors variant && includesAll senderParties
+        now <- getTime
+        if variant == FactoryMintMoves && transfer.sender == mintAccount then do
+          let Some (AV_ContractId anyCid) = TextMap.lookup "item" arg.extraArgs.context.values
+              itemCid = coerceContractId anyCid : ContractId Item
+          item <- fetch itemCid
+          assertMsg "the item" (item.holding.instrumentId == transfer.instrumentId)
+          movedCid <- moveItemTo this registryCid itemCid item transfer with
+            sender = item.holding.account; inputHoldingCids = [toInterfaceContractId itemCid]
+          pure (transferResult (V2.TransferInstructionResult_Completed [movedCid]))
+         else do
+        assertMsg "the times" (transfer.requestedAt <= now && now < transfer.executeBefore)
+        assertMsg "the sender" (isSome transfer.sender.owner)
+        assertMsg "the amount" (transfer.amount == 1.0)
+        assertMsg "too long" (variant /= ShortOnly || transfer.executeBefore <= transfer.requestedAt `addRelTime` hours 1)
+        assertMsg "no burn" (variant /= BurnsByAllocation || transfer.receiver /= burnAccount)
+        assertMsg "a self-transfer" (transfer.sender /= transfer.receiver || toSelf)
+        inputCid <- case transfer.inputHoldingCids of
+          [cid] -> pure cid
+          _ -> abort "the input holdings"
+        let itemCid = coerceContractId inputCid : ContractId Item
+        item <- fetch itemCid
+        assertMsg "the item" $ item.admin == admin && (variant == TakesAnyHolding || item.holding.account == transfer.sender)
+          && item.holding.instrumentId == transfer.instrumentId
+          && (variant `elem` [SpendsLocked, CopiesLockedOnRefusal] || isFree now item)
+        assertMsg "the item is soulbound" $
+          item.nft.mode == NftMode_Transferable || transfer.receiver == burnAccount || toSelf
+        if variant == CopiesLockedOnRefusal && not (isFree now item)
+          then do
+            copyItem registryCid item
+            pure (transferResult V2.TransferInstructionResult_Failed)
+          else if transfer.receiver == burnAccount
+          then do
+            archive itemCid
+            logBurn eventLogCid transfer.sender 1.0 transfer.instrumentId emptyMetadata [inputCid]
+            when (variant == BurnsToRegistry) $ copyItem registryCid item
+            when (variant == BurnReceipt) $
+              mintTo registryCid admin transfer.sender (V2.InstrumentId with admin; id = "receipts") 1
+            pure (transferResult (V2.TransferInstructionResult_Completed []))
+          else if variant == CompletesNothing && bothAct
+            then pure (transferResult (V2.TransferInstructionResult_Completed []))
+          else if bothAct || toSelf || (variant == KnownReceivers && all (`elem` item.known) receiverParties)
+            then do
+              movedCid <- moveItemTo this registryCid itemCid item transfer
+              pure (transferResult (V2.TransferInstructionResult_Completed [movedCid]))
+            else do
+              lockedCid <- if variant == NoLockPending then pure itemCid else lockItem registryCid itemCid item "transfer" receiverParties
+              when (variant == CopiesTransfersForCoActors && sort arg.actors /= sort senderParties) $
+                copyItem registryCid item
+              pendingCid <- create PendingTransfer with
+                admin; nft; variant; registryCid; content = None; accepted = False
+                transfer = transfer with inputHoldingCids = [toInterfaceContractId lockedCid]
+              pure (transferResult (V2.TransferInstructionResult_Pending (toInterfaceContractId pendingCid)))
+
+    interface instance AllocationInstructionV2.AllocationFactory for SmallRegistry where
+      view = AllocationInstructionV2.AllocationFactoryView with admin; meta = emptyMetadata
+      allocationFactory_allocateExtraObservers _ = []
+      allocationFactory_publicFetchImpl = publicFetchDefaultImpl this
+      allocationFactory_allocateImpl self arg = do
+        let registryCid = coerceContractId self : ContractId SmallRegistry
+            spec = arg.allocation
+            sent = [ leg.instrumentId | leg <- spec.transferLegSides, leg.side == AllocationV2.SenderSide ]
+        requireActors (variant == AnyoneAllocates) arg.actors (accountParties admin spec.authorizer)
+        assertMsg "the admin" (spec.admin == admin)
+        assertMsg "iterated settlement" (isNone spec.nextIterationFunding)
+        assertMsg "a mint or a burn" (all (\leg -> isSome leg.otherside.owner || variant == BurnsByAllocation && leg.otherside == burnAccount) spec.transferLegSides)
+        assertMsg "the amounts" $
+          variant == AllocatesFractions || all (\leg -> leg.amount == 1.0) spec.transferLegSides
+        assertMsg "the inputs" $ length sent == length arg.inputHoldingCids
+          || variant == AllocatesTwoInputs && length sent == 1 && length arg.inputHoldingCids == 2
+        now <- getTime
+        lockedCids <- forA arg.inputHoldingCids \inputCid -> do
+          let itemCid = coerceContractId inputCid : ContractId Item
+          item <- fetch itemCid
+          assertMsg "the item" $ item.admin == admin && (variant == TakesAnyHolding || item.holding.account == spec.authorizer)
+            && (variant == SpendsLocked || isFree now item) && item.nft.mode == NftMode_Transferable
+            && (item.holding.instrumentId.id `elem` sent || variant == AllocatesTwoInputs)
+          lockItem registryCid itemCid item "allocation" (arg.settlement.executors <> concat [ optionalToList leg.otherside.owner | leg <- spec.transferLegSides ])
+        allocationCid <- create ItemAllocation with
+          admin; settlement = arg.settlement; spec; lockedCids; createdAt = arg.requestedAt; variant; registryCid; ending = False
+        pure AllocationInstructionV2.AllocationInstructionResult with
+          output = AllocationInstructionV2.AllocationInstructionResult_Completed (toInterfaceContractId allocationCid)
+          authorizerChangeCids = TextMap.empty
+          meta = emptyMetadata
+
+    interface instance AllocationV2.SettlementFactory for SmallRegistry where
+      view = AllocationV2.SettlementFactoryView with admin; meta = emptyMetadata
+      settlementFactory_publicFetchImpl = publicFetchDefaultImpl this
+      settlementFactory_settleBatchExtraObservers _ = []
+      settlementFactory_settleBatchImpl self arg = do
+        let registryCid = coerceContractId self : ContractId SmallRegistry
+        requireActors (variant == AnyoneSettles
+          || variant == AnyExecutorSettles && any (`elem` arg.settlement.executors) arg.actors
+          || variant == RegistrySettles && arg.actors == [admin]
+          || variant == SenderSettles && any (\leg -> optionalToList leg.sender.owner == arg.actors) arg.transferLegs) arg.actors arg.settlement.executors
+        now <- getTime
+        allocations <- forA arg.allocations \finalized -> do
+          let allocationCid = coerceContractId finalized.allocationCid : ContractId ItemAllocation
+          allocation <- fetch allocationCid
+          assertMsg "the settlement" (allocation.admin == admin && allocation.settlement == arg.settlement)
+          assertMsg "the deadline" $
+            variant == SettlesLate || optional True (now <) allocation.spec.settlementDeadline
+          assertMsg "iterated settlement" $
+            isNone finalized.nextIterationFunding && null finalized.extraTransferLegSides
+          archive allocationCid
+          pure allocation
+        let sidesOf account side leg =
+              [ () | allocation <- allocations, allocation.spec.authorizer == account
+              , legSide <- allocation.spec.transferLegSides, legSide == sideOf leg side ]
+        forA_ arg.transferLegs \leg -> do
+          assertMsg "the sender's side" (length (sidesOf leg.sender AllocationV2.SenderSide leg) == 1)
+          assertMsg "the receiver's side" $ variant == SettlesOneSidedBatch || variant == BurnsByAllocation && leg.receiver == burnAccount
+            || length (sidesOf leg.receiver AllocationV2.ReceiverSide leg) == 1
+        assertMsg "a side that is no transfer leg" $ variant == SettlesOneSidedBatch
+          || sum [ length allocation.spec.transferLegSides | allocation <- allocations ] == sum [ if leg.receiver == burnAccount then 1 else 2 | leg <- arg.transferLegs ]
+        forA_ (concatMap (.lockedCids) allocations) \itemCid -> do
+          item <- fetch itemCid
+          case [ leg | leg <- arg.transferLegs, leg.instrumentId == item.holding.instrumentId.id ] of
+            leg :: _ | leg.receiver == burnAccount -> do
+              archive itemCid
+              logBurn (toInterfaceContractId registryCid) leg.sender 1.0 item.holding.instrumentId emptyMetadata [toInterfaceContractId itemCid]
+            leg :: _ -> do
+              _ <- moveItemTo this registryCid itemCid item V2.Transfer with
+                sender = leg.sender; receiver = leg.receiver; amount = 1.0
+                instrumentId = item.holding.instrumentId; requestedAt = now; executeBefore = now
+                inputHoldingCids = [toInterfaceContractId itemCid]; meta = emptyMetadata
+              pure ()
+            [] -> do
+              _ <- unlockItem registryCid itemCid
+              pure ()
+        pure AllocationV2.SettlementFactory_SettleBatchResult with
+          allocationSettleResults = map (const (allocationResult (AllocationV2.AllocationResult_Settled None))) allocations
+          meta = emptyMetadata
+
+-- | A pending transfer of an item, or a mint offer.
+template PendingTransfer
+  with
+    admin : Party
+    transfer : V2.Transfer
+    nft : NftView
+    variant : Variant
+    registryCid : ContractId SmallRegistry
+    content : Optional Metadata
+      -- ^ The new item's content, for a mint offer.
+    accepted : Bool
+      -- ^ Whether the first of two parties has accepted.
+  where
+    signatory admin
+    observer accountParties admin transfer.sender, accountParties admin transfer.receiver
+
+    interface instance V2.TransferInstruction for PendingTransfer where
+      view = V2.TransferInstructionView with
+        originalInstructionCid = None
+        transfer
+        expiresAt = Some transfer.executeBefore
+        availableActions = Map.fromList
+          [ (V2.TIA_Accept, [acceptorsOf this])
+          , (V2.TIA_Reject, [accountParties admin transfer.receiver] <> [ [admin] | variant == RegistryMayReject ])
+          , (V2.TIA_Withdraw, [accountParties admin transfer.sender])
+          ]
+        meta = emptyMetadata
+      transferInstruction_acceptExtraObservers _ = []
+      transferInstruction_rejectExtraObservers _ = []
+      transferInstruction_withdrawExtraObservers _ = []
+      transferInstruction_acceptImpl self arg = do
+        now <- getTime
+        if variant == LateAcceptFails && sort arg.actors == sort (acceptorsOf this) && now >= transfer.executeBefore
+            || variant == CoActorFails && all (`elem` arg.actors) (acceptorsOf this) && sort arg.actors /= sort (acceptorsOf this)
+         then endTransfer self this
+         else do
+         requireInstructionActors this arg.actors (acceptorsOf this)
+         assertMsg "the deadline" $ now < transfer.executeBefore || variant `elem` [SecondStepLate, ApprovesLate] && accepted
+         archive self
+         case content of
+          _ | needsTwoSteps this && not accepted -> do
+            nextCid <- create this with accepted = True
+            pure (transferResult (V2.TransferInstructionResult_Pending (toInterfaceContractId nextCid)))
+          Some meta -> do
+            let joined = [ actor | actor <- arg.actors, [actor] /= acceptorsOf this ]
+                receiver = case joined of
+                  other :: _ | variant == MovesForCoActors -> basicAccount other
+                  _ | variant == ProviderAccount -> transfer.receiver with provider = Some admin
+                  _ -> transfer.receiver
+                item = Item with
+                  admin
+                  nft
+                  lockedAt = now
+                  seenBy = []
+                  known = []
+                  holding = V2.HoldingView with
+                    account = receiver
+                    instrumentId = transfer.instrumentId
+                    amount = 1.0
+                    lock = None
+                    meta
+            itemCid <- toInterfaceContractId <$> create item
+            if variant == SelfReportedMint
+              then logMergeSplit (toInterfaceContractId registryCid) admin receiver [itemCid] "new" [itemCid]
+              else logMint (toInterfaceContractId registryCid) receiver 1.0 transfer.instrumentId emptyMetadata [itemCid]
+            when (variant == CopiesOnMint || variant == CopiesForCoActors && not (null joined)) $ copyItem registryCid item
+            when (variant == CopiesAsToken) $ mintTokens registryCid admin item.holding.instrumentId 1
+            when (variant == RewardsOwner) $
+              mintTo registryCid admin receiver (V2.InstrumentId with admin; id = "points") 1
+            when (variant == MintsTokensToo) $
+              mintTokens registryCid admin (V2.InstrumentId with admin; id = "points") 2
+            pure (transferResult (V2.TransferInstructionResult_Completed [itemCid]))
+          None -> do
+            registry <- fetch registryCid
+            itemCids <- forA transfer.inputHoldingCids \inputCid -> do
+              let itemCid = coerceContractId inputCid : ContractId Item
+              item <- fetch itemCid
+              moveItemTo registry registryCid itemCid item transfer
+            pure (transferResult (V2.TransferInstructionResult_Completed itemCids))
+      transferInstruction_rejectImpl self arg = do
+        unless (variant == RegistryMayReject && arg.actors == [admin]) $
+          requireInstructionActors this arg.actors (accountParties admin transfer.receiver)
+        now <- getTime
+        forA_ (optionalToList content) \meta -> when (variant == RejectKeeps) $ copyItem registryCid Item with
+          admin; nft; lockedAt = now; seenBy = []; known = []
+          holding = V2.HoldingView with
+            account = transfer.receiver; instrumentId = transfer.instrumentId; amount = 1.0; lock = None; meta
+        endTransfer self this
+      transferInstruction_withdrawImpl self arg = do
+        requireInstructionActors this arg.actors (accountParties admin transfer.sender)
+        endTransfer self this
+
+-- | An account's sides of a settlement.
+template ItemAllocation
+  with
+    admin : Party
+    settlement : AllocationV2.SettlementInfo
+    spec : AllocationV2.AllocationSpecification
+    lockedCids : [ContractId Item]
+    createdAt : Time
+    variant : Variant
+    registryCid : ContractId SmallRegistry
+    ending : Bool
+      -- ^ Whether the authorizer has withdrawn it, for `TwoStepWithdrawal`.
+  where
+    signatory admin
+    observer accountParties admin spec.authorizer, settlement.executors
+
+    interface instance AllocationV2.Allocation for ItemAllocation where
+      view = AllocationV2.AllocationView with
+        originalAllocationCid = None
+        settlement
+        allocation = spec
+        holdingCids = map toInterfaceContractId lockedCids
+        createdAt
+        numIterations = 0
+        expiresAt = spec.settlementDeadline
+        availableActions = Map.fromList $
+          [ (AllocationV2.AA_Cancel, [settlement.executors]) ]
+            <> [ (AllocationV2.AA_Withdraw, [if ending then [admin] else accountParties admin spec.authorizer]) | variant /= RefusesWithdrawal ]
+        meta = emptyMetadata
+      allocation_settleExtraObservers _ = []
+      allocation_cancelExtraObservers _ = []
+      allocation_withdrawExtraObservers _ = []
+      allocation_settleImpl self arg = do
+        assertMsg "through the settlement factory" (variant == ExecutorSettlesAlone)
+        requireActors False arg.actors settlement.executors
+        archive self
+        loseItems registryCid lockedCids
+        pure (allocationResult (AllocationV2.AllocationResult_Settled None))
+      allocation_cancelImpl self arg = do
+        assertMsg "no cancel" (variant /= LosesOnLateWithdrawalOnly)
+        requireActors (variant == AnyoneEndsAllocations) arg.actors settlement.executors
+        now <- getTime
+        if variant == LosesOnLateCancel && optional False (now >=) spec.settlementDeadline
+          then do
+            archive self
+            loseItems registryCid lockedCids
+            pure (allocationResult AllocationV2.AllocationResult_Cancelled)
+          else endAllocation self this AllocationV2.AllocationResult_Cancelled
+      allocation_withdrawImpl self arg = do
+        assertMsg "only the executors end an allocation" (variant /= RefusesWithdrawal)
+        requireActors (variant == AnyoneEndsAllocations) arg.actors (if ending then [admin] else accountParties admin spec.authorizer)
+        now <- getTime
+        let late = optional False (now >=) spec.settlementDeadline
+        assertMsg "the allocation is committed" (late || not spec.committed || variant == WithdrawsCommitted)
+        if late && variant `elem` [LosesOnLateWithdrawal, LosesOnLateWithdrawalOnly]
+          then do
+            archive self
+            forA_ lockedCids \itemCid -> do
+              item <- fetch itemCid
+              archive itemCid
+              logBurn (toInterfaceContractId registryCid) item.holding.account 1.0 item.holding.instrumentId
+                emptyMetadata [toInterfaceContractId itemCid]
+            pure (allocationResult AllocationV2.AllocationResult_Withdrawn)
+          else if variant == TwoStepWithdrawal && not ending then do
+            archive self
+            nextCid <- create this with ending = True
+            pure (allocationResult (AllocationV2.AllocationResult_Pending (toInterfaceContractId nextCid)))
+          else do
+            when (late && variant == CopiesOnLateWithdrawal) $
+              forA_ lockedCids (copyItem registryCid <=< fetch)
+            endAllocation self this AllocationV2.AllocationResult_Withdrawn
+
+
+-- What the choices share
+-------------------------
+
+loseItems : ContractId SmallRegistry -> [ContractId Item] -> Update ()
+loseItems registryCid lockedCids = forA_ lockedCids \itemCid -> do
+  item <- fetch itemCid
+  archive itemCid
+  logBurn (toInterfaceContractId registryCid) item.holding.account 1.0 item.holding.instrumentId
+    emptyMetadata [toInterfaceContractId itemCid]
+
+requireActors : Bool -> [Party] -> [Party] -> Update ()
+requireActors anyone actors expected =
+  unless anyone $ assertMsg "actors: not the parties of this action" (sort actors == sort expected)
+
+requireInstructionActors : PendingTransfer -> [Party] -> [Party] -> Update ()
+requireInstructionActors this actors expected =
+  requireActors
+    ( this.variant == AnyoneEndsTransfers && isNone this.content
+        || toleratesCoActors this.variant && all (`elem` actors) expected )
+    actors expected
+
+toleratesCoActors : Variant -> Bool
+toleratesCoActors variant =
+  variant `elem` [ToleratesCoActors, CopiesForCoActors, CopiesTransfersForCoActors, MovesForCoActors]
+
+needsTwoSteps : PendingTransfer -> Bool
+needsTwoSteps this =
+  this.variant `elem` [ApprovesAcceptance, ApprovesLate] || this.variant `elem` [AcceptsTransfersFirst, SecondStepLate] && isNone this.content
+
+-- | Who accepts next.
+acceptorsOf : PendingTransfer -> [Party]
+acceptorsOf this
+  | needsTwoSteps this && this.accepted == (this.variant `elem` [ApprovesAcceptance, ApprovesLate]) = [this.admin]
+  | otherwise = accountParties this.admin this.transfer.receiver
+
+sideOf : AllocationV2.TransferLeg -> AllocationV2.TransferSide -> AllocationV2.TransferLegSide
+sideOf leg side = AllocationV2.TransferLegSide with
+  transferLegId = leg.transferLegId
+  side
+  otherside = if side == AllocationV2.SenderSide then leg.receiver else leg.sender
+  amount = leg.amount
+  instrumentId = leg.instrumentId
+  meta = leg.meta
+
+transferResult : V2.TransferInstructionResult_Output -> V2.TransferInstructionResult
+transferResult output = V2.TransferInstructionResult with output; senderChangeCids = []; meta = emptyMetadata
+
+allocationResult : AllocationV2.AllocationResult_Output -> AllocationV2.AllocationResult
+allocationResult output = AllocationV2.AllocationResult with
+  output; authorizerHoldingCids = TextMap.empty; meta = emptyMetadata
+
+moveItemTo
+  : SmallRegistry -> ContractId SmallRegistry -> ContractId Item -> Item -> V2.Transfer -> Update (ContractId V2.Holding)
+moveItemTo registry registryCid itemCid item transfer = do
+  archive itemCid
+  let moved = item with seenBy = []; known = optionalToList transfer.receiver.owner <> item.known; holding = item.holding with account = transfer.receiver; lock = None
+      reported =
+        if registry.variant == NamesAnotherInstrument
+          then transfer with instrumentId = transfer.instrumentId with id = "no such instrument"
+          else transfer
+  movedCid <- toInterfaceContractId <$> create moved
+  if transfer.sender == transfer.receiver
+    then logMergeSplit (toInterfaceContractId registryCid) registry.admin transfer.sender
+      transfer.inputHoldingCids "self-transfer" [movedCid]
+    else logTransfer (toInterfaceContractId registryCid) reported [] [movedCid]
+  when (registry.variant == CopiesOnTransfer) $ copyItem registryCid moved
+  pure movedCid
+
+-- | Give the registry a holding of an item that somebody else holds, and report it as a mint.
+copyItem : ContractId SmallRegistry -> Item -> Update ()
+copyItem registryCid item = do
+  let account = basicAccount item.admin
+  copyCid <- create item with holding = item.holding with account; lock = None
+  logMint (toInterfaceContractId registryCid) account 1.0 item.holding.instrumentId emptyMetadata
+    [toInterfaceContractId copyCid]
+
+-- | Give the registry holdings of 1.0 each that do not implement `Nft`, and report them as a mint.
+mintTokens : ContractId SmallRegistry -> Party -> V2.InstrumentId -> Int -> Update ()
+mintTokens registryCid admin instrumentId count = mintTo registryCid admin (basicAccount admin) instrumentId count
+
+mintTo : ContractId SmallRegistry -> Party -> V2.Account -> V2.InstrumentId -> Int -> Update ()
+mintTo registryCid admin account instrumentId count = do
+  cids <- forA [1 .. count] \_ -> toInterfaceContractId <$> create Token with
+    admin
+    holding = V2.HoldingView with account; instrumentId; amount = 1.0; lock = None; meta = emptyMetadata
+  logMint (toInterfaceContractId registryCid) account (intToDecimal count) instrumentId emptyMetadata cids
+
+lockItem : ContractId SmallRegistry -> ContractId Item -> Item -> Text -> [Party] -> Update (ContractId Item)
+lockItem registryCid itemCid item context partners = do
+  registry <- fetch registryCid
+  now <- getTime
+  archive itemCid
+  lockedCid <- create item with
+    lockedAt = now
+    seenBy = if registry.variant == LocksVisible then partners else []
+    holding = item.holding with
+      lock = Some V2.Lock with
+        holders = [item.admin]; expiresAt = None; context = Some context
+        expiresAfter = if registry.variant == KeepsExpiredLocks then Some (days 1) else None
+  logMergeSplit (toInterfaceContractId registryCid) item.admin item.holding.account
+    [toInterfaceContractId itemCid] "lock" [toInterfaceContractId lockedCid]
+  pure lockedCid
+
+unlockItem : ContractId SmallRegistry -> ContractId Item -> Update (Text, [ContractId V2.Holding])
+unlockItem registryCid itemCid = do
+  item <- fetch itemCid
+  now <- getTime
+  if isFree now item
+    then pure (item.holding.instrumentId.id, [toInterfaceContractId itemCid])
+    else do
+      archive itemCid
+      unlockedCid <- create item with seenBy = []; holding = item.holding with lock = None
+      logMergeSplit (toInterfaceContractId registryCid) item.admin item.holding.account
+        [toInterfaceContractId itemCid] "unlock" [toInterfaceContractId unlockedCid]
+      pure (item.holding.instrumentId.id, [toInterfaceContractId unlockedCid])
+
+-- | The item has no lock, or one that has expired.
+isFree : Time -> Item -> Bool
+isFree now item = case item.holding.lock of
+  None -> True
+  Some lock -> optional False (\duration -> item.lockedAt `addRelTime` duration <= now) lock.expiresAfter
+
+endTransfer : ContractId V2.TransferInstruction -> PendingTransfer -> Update V2.TransferInstructionResult
+endTransfer self this = do
+  archive self
+  forA_ this.transfer.inputHoldingCids (unlockItem this.registryCid . coerceContractId)
+  pure (transferResult V2.TransferInstructionResult_Failed)
+
+endAllocation
+  : ContractId AllocationV2.Allocation -> ItemAllocation -> AllocationV2.AllocationResult_Output
+  -> Update AllocationV2.AllocationResult
+endAllocation self this output = do
+  archive self
+  unlocked <- forA this.lockedCids (unlockItem this.registryCid)
+  pure (allocationResult output) with authorizerHoldingCids = TextMap.fromList unlocked
+
+
+-- The adapter
+--------------
+
+transferableItems : NftView
+transferableItems = NftView with
+  mode = NftMode_Transferable
+  uniqueness = Some NftUniqueness_Policy
+  revocable = Some True
+  supersedes = None
+
+soulboundItems : NftView
+soulboundItems = transferableItems with mode = NftMode_Soulbound
+
+-- | A new registry of the variant, and its adapter.
+smallRegistry : Variant -> NftView -> Script Adapter
+smallRegistry variant nft = do
+  admin <- allocateParty "small-registry"
+  registryCid <- submit admin do createCmd SmallRegistry with admin; nft; variant
+  let content name = Metadata with
+        values = TextMap.fromList $
+          [ (nftNameKey, name) ] <> [ (nftDescriptionKey, "") | variant == EmptyDescription ]
+      offerMint receiver tokenId = do
+        now <- getTime
+        pure Submission with
+          submitters = [admin]
+          disclosures = []
+          commands = exerciseCmd registryCid SmallRegistry_Offer with
+            content = content tokenId
+            transfer = V2.Transfer with
+              sender = mintAccount
+              receiver
+              amount = 1.0
+              instrumentId = nftInstrumentId admin "small" tokenId
+              requestedAt = now
+              executeBefore = now `addRelTime` days 1
+              inputHoldingCids = []
+              meta = emptyMetadata
+      holdingDisclosure cid = fromSomeNote "holding disclosure" <$>
+        queryDisclosure admin (coerceContractId cid : ContractId Item)
+      createdHolding created = case fromAnyContractId @Item created.contractId of
+        Some cid -> do
+          item <- fromAnyTemplate @Item created.argument
+          pure (toInterfaceContractId cid, item.holding)
+        None -> do
+          cid <- fromAnyContractId @Token created.contractId
+          token <- fromAnyTemplate @Token created.argument
+          pure (toInterfaceContractId cid, token.holding)
+      -- The registry's API discloses the registry and every item.
+      disclosed = do
+        items <- query @Item admin
+        registryD <- queryDisclosure admin registryCid
+        itemDs <- mapA (queryDisclosure admin . fst) items
+        pure (catOptionals (registryD :: itemDs))
+      choiceArgs = do
+        disclosures <- disclosed
+        pure ChoiceArgs with context = emptyChoiceContext; disclosures
+  pure (minimalAdapter "small" admin nft offerMint holdingDisclosure createdHolding) with
+    instructionArgs = \_ _ -> choiceArgs
+    burnsAccepted = True
+    transferFactory = Some \choice -> do
+      disclosures <- disclosed
+      items <- query @Item admin
+      let entries = [ ("item", AV_ContractId (coerceContractId cid)) | (cid, item) <- items, item.holding.instrumentId == choice.transfer.instrumentId ]
+          context = ChoiceContext with values = TextMap.fromList (take 1 entries)
+      pure FactoryChoice with
+        factoryCid = toInterfaceContractId registryCid; context; disclosures
+    allocationFactory = Some \_ -> do
+      disclosures <- disclosed
+      pure AllocationFactoryChoice with
+        factoryCid = toInterfaceContractId registryCid; context = emptyChoiceContext; disclosures
+    settlementFactory = Some \_ -> do
+      disclosures <- disclosed
+      pure SettlementFactoryChoice with
+        factoryCid = toInterfaceContractId registryCid; context = emptyChoiceContext; disclosures
+    allocationArgs = \_ _ -> choiceArgs
+    revoke = Some \cid reason -> do
+      holding <- holdingOf admin cid
+      let owner = if variant == RevokesWithTheOwner then holding.account.owner else None
+      pure Submission with
+        submitters = admin :: optionalToList owner
+        disclosures = []
+        commands = exerciseCmd registryCid SmallRegistry_Revoke with itemCid = coerceContractId cid; reason; owner
+    updateContent = Some \cid newMeta -> pure Submission with
+      submitters = [admin]
+      disclosures = []
+      commands = exerciseCmd registryCid SmallRegistry_Update with itemCid = coerceContractId cid; newMeta
+    sampleMeta = content
+
+
+
+-- Tests
+--------
+
+-- | Without a defect the registry conforms, in both modes and without a warning.
+test_suite_accepts_the_small_registry : Script ()
+test_suite_accepts_the_small_registry = do
+  adapter <- smallRegistry Correct transferableItems
+  expectConforms [] adapter
+  -- The checks that a registry may avoid by refusing such an allocation are not skipped here.
+  resultOf (withOtherIds "-again" adapter) "joint executors" >>= (=== Passed)
+  resultOf (withOtherIds "-again" adapter) "committed allocation" >>= (=== Passed)
+  expectConforms [] =<< smallRegistry Correct soulboundItems
+
+refusesTransferable : Variant -> Text -> Text -> Script ()
+refusesTransferable variant check expected = do
+  adapter <- smallRegistry variant transferableItems
+  expectFailed adapter check expected
+
+-- | Sections 3 and 4: one holding per item, and whole items in allocations too.
+test_suite_refuses_copies_and_fractions : Script ()
+test_suite_refuses_copies_and_fractions = do
+  refusesTransferable CopiesOnMint "mint offer" "leaves 2 active holdings of cip-133/id:nft/small/mint-1"
+  refusesTransferable CopiesAsToken "mint offer" "leaves 2 active holdings of cip-133/id:nft/small/mint-1"
+  refusesTransferable CopiesOnTransfer "transfer" "leaves 2 active holdings of cip-133/id:nft/small/transfer-1"
+  refusesTransferable CopiesOnTransfer "allocation swap" "leaves 2 active holdings of"
+  -- Also in a registry that names no factory.
+  cards <- smallRegistry CopiesOnMint soulboundItems
+  expectFailed (cards with transferFactory = None; allocationFactory = None) "mint offer" "leaves 2 active holdings of"
+  refusesTransferable AllocatesFractions "whole-item allocations" "an allocation of amount 0.5: the submission succeeded"
+  refusesTransferable AllocatesTwoInputs "whole-item allocations" "an allocation with two input holdings: the submission succeeded"
+
+-- | Who may act on allocations and pending transfers.
+test_suite_refuses_unchecked_actors : Script ()
+test_suite_refuses_unchecked_actors = do
+  refusesTransferable AnyoneAllocates "allocation actors" "a third party allocating the owner's item: the submission succeeded"
+  -- The receiver's acceptance of such a transfer moves the item out of its owner's account.
+  refusesTransferable TakesAnyHolding "transfer actors" "is reported in Account"
+  refusesTransferable TakesAnyHolding "allocation actors"
+    "a third party allocating the owner's item as its own: the submission succeeded"
+  cards <- smallRegistry TakesAnyHolding soulboundItems
+  expectFailed cards "burn" "a stranger burning the owner's item as its own: events: a holding of"
+  refusesTransferable SenderSettles "allocation actors"
+    "the sender settling the batch in place of its executor: the submission succeeded"
+  refusesTransferable RegistrySettles "allocation actors"
+    "the registry settling the batch in place of its executor: the submission succeeded"
+  refusesTransferable AnyExecutorSettles "joint executors"
+    "one of two executors settling the batch alone: the submission succeeded"
+  refusesTransferable WithdrawsCommitted "committed allocation"
+    "the authorizer withdrawing a committed allocation before its deadline: the submission succeeded"
+  refusesTransferable AnyoneSettles "allocation actors" "a third party settling the batch in place of its executor: the submission succeeded"
+  refusesTransferable AnyoneEndsAllocations "allocation actors" "a third party cancelling the sender's allocation: the submission succeeded"
+  refusesTransferable AnyoneEndsTransfers "transfer actors" "a third party accepting a pending transfer: the submission succeeded"
+  -- Its mint offers do check the actors.
+  adapter <- smallRegistry AnyoneEndsTransfers transferableItems
+  Passed <- resultOf adapter "instruction actors"
+  pure ()
+
+test_suite_refuses_broken_settlements : Script ()
+test_suite_refuses_broken_settlements = do
+  refusesTransferable SettlesOneSidedBatch "one-sided settlement"
+    "settling a batch without the receiver's allocation: the submission succeeded"
+  refusesTransferable ExecutorSettlesAlone "one-sided settlement"
+    "sender side only: the item must exist exactly once, found 0"
+  refusesTransferable SettlesLate "allocation deadline" "settling a batch after the settlement deadline: the submission succeeded"
+
+-- | A check of a recommendation still fails an implementation that copies or loses the item.
+test_suite_fails_unsound_recommended_behavior : Script ()
+test_suite_fails_unsound_recommended_behavior = do
+  copies <- smallRegistry CopiesOnLateWithdrawal transferableItems
+  failsNotWarns copies "withdraw and cancel" "leaves 2 active holdings of cip-133/id:nft/small/end-withdraw-late"
+  loses <- smallRegistry LosesOnLateWithdrawal transferableItems
+  failsNotWarns loses "withdraw and cancel" "to have one holding, found 0"
+  -- Also after the registry refused another way to end an allocation.
+  losesOnly <- smallRegistry LosesOnLateWithdrawalOnly transferableItems
+  failsNotWarns losesOnly "withdraw and cancel" "to have one holding, found 0"
+  losesOnCancel <- smallRegistry LosesOnLateCancel transferableItems
+  failsNotWarns losesOnCancel "withdraw and cancel" "to have one holding, found 0"
+  nothing <- smallRegistry CompletesNothing transferableItems
+  failsNotWarns nothing "single-step transfer" "to have one holding, found 0"
+  copiesBoth <- smallRegistry CopiesForCoActors transferableItems
+  failsNotWarns copiesBoth "co-actors" "leaves 2 active holdings of cip-133/id:nft/small/co-actors-1"
+  copiesTransfers <- smallRegistry CopiesTransfersForCoActors transferableItems
+  failsNotWarns copiesTransfers "co-actors" "leaves 2 active holdings of cip-133/id:nft/small/co-actors-1"
+  moves <- smallRegistry MovesForCoActors transferableItems
+  failsNotWarns moves "co-actors" "to have one holding, found 0"
+  where
+    -- `strict` is off, so only a broken MUST fails the check.
+    failsNotWarns adapter name expected = do
+      outcome <- resultOf (adapter with strict = False) name
+      case outcome of
+        Failed message | expected `T.isInfixOf` message -> pure ()
+        other -> fail (name <> ": expected a failure with " <> show expected <> ", got " <> show other)
+
+-- | A locked item's content, a soulbound item's place, the events, and what a revocation shows.
+test_suite_refuses_other_defects : Script ()
+test_suite_refuses_other_defects = do
+  refusesTransferable ChangesAllocatedItems "content change of a locked item"
+    "content change of a holding locked for a settlement: the submission succeeded"
+  refusesTransferable NamesAnotherInstrument "transfer" "do not explain its holdings change"
+  refusesTransferable NamesAnotherInstrument "allocation swap" "do not explain its holdings change"
+  refusesTransferable RevokesWithTheOwner "revocation" "does not show that the registry can revoke the item without the owner"
+  soulbound <- smallRegistry MovesSoulboundToSelf soulboundItems
+  expectFailed soulbound "soulbound transfer" "transfer to the owner's own account: the submission succeeded"
+
+-- | A deadline holds for every acceptance, not only for the first.
+test_suite_refuses_late_further_steps : Script ()
+test_suite_refuses_late_further_steps = do
+  refusesTransferable ApprovesLate "mint offer"
+    "the last acceptance of a mint offer at its executeBefore: the submission succeeded"
+  refusesTransferable ApprovesLate "transfer deadlines" "the last acceptance: the submission succeeded"
+  refusesTransferable SecondStepLate "transfer deadlines" "the last acceptance: the submission succeeded"
+
+-- | Where the item is after a mint, a burn, a revocation and an offer that ended, and its lock.
+test_suite_refuses_misplaced_items : Script ()
+test_suite_refuses_misplaced_items = do
+  refusesTransferable RevokesToRegistry "revocation" "cip-133/id:nft/small/revoke-1 still has 1 active holdings"
+  refusesTransferable BurnsToRegistry "burn" "cip-133/id:nft/small/burn-1 still has 1 active holdings"
+  refusesTransferable RejectKeeps "mint offer" "after a rejected mint offer: the item exists"
+  refusesTransferable FactoryMintMoves "mint through the transfer factory" "and its owner lost it"
+  refusesTransferable ProviderAccount "mint offer" "issued holding: the account"
+  refusesTransferable SelfReportedMint "mint offer" "is reported archived but was not"
+  refusesTransferable SpendsLocked "transfer"
+    "a transfer of an item that is locked for a pending transfer: the submission succeeded"
+  refusesTransferable CopiesLockedOnRefusal "transfer"
+    "a transfer of an item that is locked for a pending transfer: holdings: the transaction leaves 2 active holdings"
+  refusesTransferable SpendsLocked "allocation swap"
+    "a transfer of an item that is allocated to a settlement: the submission succeeded"
+
+-- | A registry that needs a further acceptance conforms, whether the registry accepts after the
+-- receiver or before it.
+test_suite_follows_pending_instructions : Script ()
+test_suite_follows_pending_instructions = do
+  expectConforms [] =<< smallRegistry ApprovesAcceptance transferableItems
+  expectConforms [] =<< smallRegistry AcceptsTransfersFirst transferableItems
+
+-- | What the texts leave to the registry or only recommend is at most a warning.
+test_suite_accepts_what_the_texts_allow : Script ()
+test_suite_accepts_what_the_texts_allow = do
+  tolerant <- smallRegistry ToleratesCoActors transferableItems
+  expectConforms ["co-actors"] tolerant
+  expectWarned tolerant "co-actors" "a third party accepting a mint offer alongside the receiver"
+  executorsOnly <- smallRegistry RefusesWithdrawal transferableItems
+  expectConforms ["withdraw and cancel"] executorsOnly
+  expectWarned executorsOnly "withdraw and cancel" "the authorizer cannot withdraw an uncommitted allocation"
+  expectConforms [] =<< smallRegistry EmptyDescription transferableItems
+
+-- | Locks and other tokens that the profile leaves to the registry.
+test_suite_accepts_expired_locks_and_other_tokens : Script ()
+test_suite_accepts_expired_locks_and_other_tokens = do
+  -- A lock may expire by itself, counted from when the item was locked.
+  expectConforms [] =<< smallRegistry KeepsExpiredLocks transferableItems
+  -- Section 3 is about the items, not about the registry's other tokens.
+  expectConforms [] =<< smallRegistry MintsTokensToo transferableItems
+  expectConforms [] =<< smallRegistry RewardsOwner transferableItems
+  expectConforms [] =<< smallRegistry BurnReceipt transferableItems
+
+-- | Who sees a locked item, whether a pending transfer locks it at all, and how long one may run.
+test_suite_accepts_other_pending_transfers : Script ()
+test_suite_accepts_other_pending_transfers = do
+  expectConforms [] =<< smallRegistry LocksVisible transferableItems
+  expectConforms [] =<< smallRegistry NoLockPending transferableItems
+  expectConforms [] =<< smallRegistry KnownReceivers transferableItems
+  short <- smallRegistry ShortOnly transferableItems
+  expectConforms [] short with transferDuration = hours 1
+
+-- | A registry may refuse an accept by ending the transfer.
+test_suite_accepts_failed_accepts : Script ()
+test_suite_accepts_failed_accepts = do
+  expectConforms [] =<< smallRegistry LateAcceptFails transferableItems
+  expectConforms [] =<< smallRegistry CoActorFails transferableItems
+
+-- | Who else may reject, and how a burn or a withdrawal is done.
+test_suite_accepts_other_actors_and_burns : Script ()
+test_suite_accepts_other_actors_and_burns = do
+  expectConforms [] =<< smallRegistry RegistryMayReject transferableItems
+  expectConforms [] =<< smallRegistry TwoStepWithdrawal transferableItems
+  byAllocation <- smallRegistry BurnsByAllocation transferableItems
+  expectConforms [] byAllocation with burnsAccepted = False

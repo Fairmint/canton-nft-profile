@@ -1,0 +1,57 @@
+{
+  "packages": [
+    {
+      "name": "fairmint-placeholder-splice-api-token-non-fungible-v1",
+      "version": "0.0.1",
+      "packageId": "d5b22f5f1ff8f54e88068f7799205dc6078bff7b55123e6b13ce9a6e18af75a9",
+      "darSha256": "1fbf08756ff4d86a43ae67c562d0155a2cf3a2d22f3869b774875826dcb8d66b",
+      "sdkVersion": "3.4.10",
+      "released": true
+    },
+    {
+      "name": "fairmint-placeholder-splice-api-credential-record-v1",
+      "version": "0.0.1",
+      "packageId": "91d3e010334fe872dca8e746e248694e2772263dbc3060061e2d9649e24f8734",
+      "darSha256": "60304e602ea8a34dee36775312182d12e22ad52035f6ae8f798ac9db5f9db322",
+      "sdkVersion": "3.4.10",
+      "released": true
+    },
+    {
+      "name": "NftProfileUtils-v01",
+      "version": "0.0.2",
+      "packageId": "3d49c5d4057d3278186fd43c4ae63e7e56d328d6b57994eb65a8229d7c138308",
+      "darSha256": "89075bcf0c1f85d207564ba9ae64afdff090606dacd1e0dd61b92d8dd4c1d2b6",
+      "sdkVersion": "3.4.10",
+      "released": true
+    },
+    {
+      "name": "NftProfileUtils-v01",
+      "version": "0.1.0",
+      "packageId": "b9f2582a1327a3c7976b0fffbc7f5a31d42761353b42b51c7c5182dbabfb0bf1",
+      "darSha256": "9fdf99c69bc4943f4b6b4685f119841cea77fe80566742ddc22b09e24f66454d",
+      "sdkVersion": "3.4.10"
+    },
+    {
+      "name": "NftProfileReference-v01",
+      "version": "0.0.2",
+      "packageId": "d69a59c7b8b9f594b93ccedbb174ef56642c2cc1ea0f1fcf48ae8b316302046b",
+      "darSha256": "ac32adeea835c3ff8dd08fcad7172bc28b3b8449c7817d3e2f342d8bac33b50c",
+      "sdkVersion": "3.4.10",
+      "released": true
+    },
+    {
+      "name": "NftProfileReference-v01",
+      "version": "0.1.0",
+      "packageId": "39ff501d7b77f2c9ee7128b9567fa6f9c6885a85c79ff6b14e2c57e7aa0d5d7a",
+      "darSha256": "2ade08783c81e5a25b93ff50b4ae0916924bedfbec8eefad6e1cb15e3fdc6f78",
+      "sdkVersion": "3.4.10"
+    },
+    {
+      "name": "NftProfileConformance-v01",
+      "version": "0.1.0",
+      "packageId": "4339e7d068c026eb845ab232962417435ad8713339421aaa244c9abdca7ef84c",
+      "darSha256": "0d73e3d0f8a19f2555bb8603ead660a3aa09588e9a08978b34ff07d28080799b",
+      "sdkVersion": "3.4.10"
+    }
+  ]
+}

@@ -1,0 +1,8 @@
+packages:
+  - NftProfileApi
+  - CredentialRecordApi
+  - NftProfileUtils
+  - NftProfileReference
+  - NftProfileConformance
+  - Test
+  - examples/quickstart

@@ -1,0 +1,9 @@
+*.tgz
+.daml/
+.env
+.env.*
+.nft-profile-public-export
+/generated/
+/libs/
+/nft-reader/dist/
+node_modules/

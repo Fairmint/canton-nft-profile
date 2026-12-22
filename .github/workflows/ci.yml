@@ -1,0 +1,118 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+# The workflow token can read the repository and nothing else. No job needs a secret.
+permissions:
+  contents: read
+
+jobs:
+  daml:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Restore Daml SDK cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.dpm
+          key: dpm-sdk-${{ runner.os }}-${{ hashFiles('dpm-sdks.sha256') }}
+
+      # Downloads each pinned SDK release and checks its SHA-256 against dpm-sdks.sha256.
+      - name: Install Daml SDKs (dpm)
+        run: npm run install-dpm-sdks
+
+      # Before the build: linting recreates generated/build without DARs.
+      - name: Lint Daml
+        run: npm run lint:daml
+
+      - name: Build
+        run: npm run build
+
+      - name: Compare package ids and DAR hashes with released-packages.json
+        run: npm run check:package-ids
+
+      - name: Test (Daml Script, conformance suite)
+        run: npm test
+
+      - name: Upload DARs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dars
+          path: generated/build/*/.daml/dist/*.dar
+          if-no-files-found: error
+
+  reference-registry:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: reference-registry
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Unit tests
+        run: npm test
+
+      - name: Install the wallet SDK example's npm dependencies
+        working-directory: reference-registry/wallets/da-wallet-sdk
+        run: npm ci
+
+      - name: Typecheck the wallet SDK example
+        working-directory: reference-registry/wallets/da-wallet-sdk
+        run: npm run typecheck
+
+  nft-reader:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: nft-reader
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Typecheck, test and build
+        run: npm run typecheck && npm test && npm run build

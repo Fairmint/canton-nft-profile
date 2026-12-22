@@ -1,0 +1,205 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- | The life of a poster and a badge: a registry is set up, and the two items
+-- are offered, accepted, transferred, updated, burned and revoked. Read
+-- `quickstart` from top to bottom.
+--
+-- The parties:
+--
+-- * `gallery` runs the registry and issues the items.
+-- * `operator` is independent of the gallery and co-signs its rules, so that
+--   the gallery alone cannot create items outside them.
+-- * `alice` and `bob` own items. They act only through the token-standard
+--   interfaces, so any wallet that supports Token Standard V2 can do what they
+--   do. The script also plays the registry's off-ledger API, which gives a
+--   wallet the choice context and the disclosed contracts.
+module Quickstart where
+
+import DA.Assert ((===))
+import DA.Map qualified as Map
+import DA.TextMap qualified as TextMap
+import DA.Time (addRelTime, days)
+
+import Daml.Script
+
+import Splice.Api.Token.MetadataV1
+import Splice.Api.Token.HoldingV2
+import Splice.Api.Token.TransferInstructionV2
+import Splice.Api.Token.NonFungible.V1
+import Splice.TokenStandard.Utils (basicAccount, burnAccount, toAnyContractId)
+
+import Nft.Profile.Utils
+import Nft.Profile.Reference
+
+quickstart : Script ()
+quickstart = do
+  gallery <- allocateParty "gallery"
+  operator <- allocateParty "operator"
+  alice <- allocateParty "alice"
+  bob <- allocateParty "bob"
+  now <- getTime
+  let tomorrow = addRelTime now (days 1)
+
+  -- 1. The gallery proposes the registry's rules, with a first collection. With
+  -- `NftUniqueness_Policy` the gallery undertakes never to reuse a token id.
+  proposalCid <- submit gallery $ createCmd NftRulesProposal with
+    admin = gallery
+    operators = [operator]
+    burnsAccepted = True
+    collections = Map.fromList [("posters", Some NftUniqueness_Policy)]
+    approved = []
+
+  -- 2. The operator approves. It is the last operator to do so, which creates
+  -- the rules. Both parties sign them, but neither needs the other's keys.
+  approval <- submit operator $ exerciseCmd proposalCid NftRulesProposal_Approve with operator
+  let Some rulesCid = approval.rulesCid
+
+  -- 3. The gallery offers Alice an item. Its id is `cip-133/id:nft/posters/1`.
+  -- It is not revocable, so Alice will sign it too, and the gallery cannot move
+  -- or burn it without her.
+  let poster = NftItem with
+        instrumentId = nftInstrumentId gallery "posters" "1"
+        meta = Metadata (TextMap.fromList [(nftNameKey, "Poster 1")])
+        nft = NftView with
+          mode = NftMode_Transferable
+          uniqueness = Some NftUniqueness_Policy
+          revocable = Some False
+          supersedes = None
+  offerCid <- submit gallery $ exerciseCmd rulesCid NftRules_OfferMint with
+    receiver = basicAccount alice
+    item = poster
+    collectionCid = None
+    requestedAt = now
+    executeBefore = tomorrow
+    reason = "Launch"
+
+  -- 4. Alice accepts. Her wallet needs two things from the registry's off-ledger
+  -- API: the choice context, which names the rules, and the rules contract as a
+  -- disclosed contract, because Alice is not a stakeholder of it. This script
+  -- builds both itself. `reference-registry` is a server that answers them.
+  Some rulesDisclosure <- queryDisclosure gallery rulesCid
+  submit (actAs alice <> disclose rulesDisclosure) $
+    exerciseCmd offerCid TransferInstruction_Accept with
+      actors = [alice]
+      extraArgs = contextNaming rulesCid
+  [(aliceHoldingCid, Some aliceHolding)] <- queryInterface @Holding alice
+  aliceHolding.instrumentId === poster.instrumentId
+  aliceHolding.amount === 1.0
+
+  -- 5. Alice transfers the item to Bob. The rules contract is also the transfer
+  -- factory. Bob has not agreed yet, so the item stays with Alice, locked, and a
+  -- transfer instruction waits for him.
+  let factoryCid = toInterfaceContractId @TransferFactory rulesCid
+  submit (actAs alice <> disclose rulesDisclosure) $
+    exerciseCmd factoryCid TransferFactory_Transfer with
+      transfer = Transfer with
+        sender = basicAccount alice
+        receiver = basicAccount bob
+        amount = 1.0
+        instrumentId = poster.instrumentId
+        requestedAt = now
+        executeBefore = tomorrow
+        inputHoldingCids = [aliceHoldingCid]
+        meta = emptyMetadata
+      actors = [alice]
+      extraArgs = ExtraArgs with context = emptyChoiceContext; meta = emptyMetadata
+
+  -- 6. Bob accepts. He is not a stakeholder of the locked item, so the registry
+  -- discloses it to him as well.
+  [(instructionCid, Some instruction)] <- queryInterface @TransferInstruction bob
+  let [lockedCid] = instruction.transfer.inputHoldingCids
+  Some lockedDisclosure <- queryDisclosure gallery (fromInterfaceContractId @NftHolding lockedCid)
+  submit (actAs bob <> disclose rulesDisclosure <> disclose lockedDisclosure) $
+    exerciseCmd instructionCid TransferInstruction_Accept with
+      actors = [bob]
+      extraArgs = contextNaming rulesCid
+  aliceHoldings <- queryInterface @Holding alice
+  length aliceHoldings === 0
+  [(bobHoldingCid, _)] <- queryInterface @Holding bob
+
+  -- 7. The gallery updates the item's content. Everything else stays the same:
+  -- id, owner, mode, uniqueness and `revocable`.
+  let newMeta = Metadata (TextMap.fromList [(nftNameKey, "Poster 1, second printing")])
+  updatedCid <- submit gallery $
+    exerciseCmd (fromInterfaceContractId @NftHolding bobHoldingCid) NftHolding_UpdateContent with
+      rulesCid
+      newMeta
+      reason = "New printing"
+  Some updated <- queryContractId bob updatedCid
+  updated.holding.meta === newMeta
+
+  -- 8. Bob burns the item: a transfer to the token standard's burn account. It
+  -- completes at once, because these rules accept burns.
+  submit (actAs bob <> disclose rulesDisclosure) $
+    exerciseCmd factoryCid TransferFactory_Transfer with
+      transfer = Transfer with
+        sender = basicAccount bob
+        receiver = burnAccount
+        amount = 1.0
+        instrumentId = poster.instrumentId
+        requestedAt = now
+        executeBefore = tomorrow
+        inputHoldingCids = [toInterfaceContractId updatedCid]
+        meta = emptyMetadata
+      actors = [bob]
+      extraArgs = ExtraArgs with context = emptyChoiceContext; meta = emptyMetadata
+  bobHoldings <- queryInterface @Holding bob
+  length bobHoldings === 0
+
+  -- 9. The gallery declares a second collection. This archives the rules and
+  -- creates them again, so use the new contract id from here on. With
+  -- `NftUniqueness_Enforced` the ledger refuses to issue a token id twice, and
+  -- the collection gets a record of the ids issued so far.
+  declared <- submit gallery $ exerciseCmd rulesCid NftRules_DeclareCollections with
+    declarations = [NftCollectionDeclaration "badges" (Some NftUniqueness_Enforced)]
+  let newRulesCid = declared.rulesCid
+
+  -- 10. The gallery offers Alice and Bob a badge each, in one batch that names
+  -- the collection's record. A badge is soulbound, so its owner cannot transfer
+  -- it, and revocable, so only the gallery and its operator sign it.
+  let badge number = NftItem with
+        instrumentId = nftInstrumentId gallery "badges" ("opening-night/" <> show number)
+        meta = Metadata (TextMap.fromList [(nftNameKey, "Opening night, guest " <> show number)])
+        nft = NftView with
+          mode = NftMode_Soulbound
+          uniqueness = Some NftUniqueness_Enforced
+          revocable = Some True
+          supersedes = None
+  batch <- submit gallery $ exerciseCmd newRulesCid NftRules_OfferMints with
+    offers =
+      [ NftMintOffer (basicAccount alice) (badge 1)
+      , NftMintOffer (basicAccount bob) (badge 2) ]
+    collectionCids = declared.collectionCids
+    requestedAt = now
+    executeBefore = tomorrow
+    reason = "Attended the opening"
+
+  -- 11. Alice accepts, under the new rules. Bob does not want his badge.
+  let [aliceOfferCid, bobOfferCid] = batch.instructionCids
+  Some newRulesDisclosure <- queryDisclosure gallery newRulesCid
+  submit (actAs alice <> disclose newRulesDisclosure) $
+    exerciseCmd aliceOfferCid TransferInstruction_Accept with
+      actors = [alice]
+      extraArgs = contextNaming newRulesCid
+  submit (actAs bob <> disclose newRulesDisclosure) $
+    exerciseCmd bobOfferCid TransferInstruction_Reject with
+      actors = [bob]
+      extraArgs = contextNaming newRulesCid
+
+  -- 12. The gallery revokes the badge without Alice. `pending` names the
+  -- transfer or allocation an item is locked for; this item is not locked.
+  [(badgeCid, _)] <- queryInterface @Holding alice
+  submit gallery $
+    exerciseCmd (fromInterfaceContractId @NftHolding badgeCid) NftHolding_Revoke with
+      rulesCid = newRulesCid
+      reason = "Issued by mistake"
+      pending = None
+  remaining <- queryInterface @Holding alice
+  length remaining === 0
+
+-- | The choice context of accepting, rejecting or withdrawing an instruction of
+-- the reference: it names the registry's current rules contract.
+contextNaming : ContractId NftRules -> ExtraArgs
+contextNaming rulesCid = ExtraArgs with
+  context = ChoiceContext (TextMap.fromList [(rulesContextKey, AV_ContractId (toAnyContractId rulesCid))])
+  meta = emptyMetadata

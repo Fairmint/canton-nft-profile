@@ -1,0 +1,26 @@
+sdk-version: 3.4.10
+# The Daml Script tests of the profile packages: the conformance suite run against the reference in every
+# configuration, the reference itself, and mutants the suite must refuse.
+name: Test
+source: daml
+version: 0.0.1
+dependencies:
+  - daml-prim
+  - daml-stdlib
+  - daml-script
+data-dependencies:
+  - ../NftProfileApi/.daml/dist/fairmint-placeholder-splice-api-token-non-fungible-v1-0.0.1.dar
+  - ../NftProfileUtils/.daml/dist/NftProfileUtils-v01-0.1.0.dar
+  - ../NftProfileReference/.daml/dist/NftProfileReference-v01-0.1.0.dar
+  - ../NftProfileConformance/.daml/dist/NftProfileConformance-v01-0.1.0.dar
+  - ../libs/splice/daml/dars/splice-api-token-metadata-v1-1.0.0.dar
+  - ../libs/splice/daml/dars/splice-api-token-holding-v1-1.0.0.dar
+  - ../libs/splice/daml/dars/splice-api-token-holding-v2-1.0.0.dar
+  - ../libs/splice/daml/dars/splice-api-token-transfer-instruction-v1-1.0.0.dar
+  - ../libs/splice/daml/dars/splice-api-token-transfer-instruction-v2-1.0.0.dar
+  - ../libs/splice/daml/dars/splice-api-token-transfer-events-v2-1.0.0.dar
+  - ../libs/splice/daml/dars/splice-api-token-allocation-v2-1.0.0.dar
+  - ../libs/splice/daml/dars/splice-api-token-allocation-instruction-v2-1.0.0.dar
+  - ../libs/splice/daml/dars/splice-token-standard-utils-2.0.0.dar
+build-options:
+  - -Wno-template-interface-depends-on-daml-script

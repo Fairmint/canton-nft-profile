@@ -1,0 +1,9 @@
+Canton NFT Profile
+Copyright 2026 Fairmint
+
+This product includes software developed by Fairmint.
+
+CredentialRecordApi/daml/Splice/Api/Credential/RecordV1.daml is vendored from
+canton-network/splice (https://github.com/canton-network/splice):
+Copyright (c) 2024 Digital Asset (Switzerland) GmbH and/or its affiliates.
+Licensed under the Apache License, Version 2.0.

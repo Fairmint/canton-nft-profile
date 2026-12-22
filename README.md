@@ -1,0 +1,185 @@
+# Canton NFT Profile
+
+Unique items on the [Canton Network](https://www.canton.network/): art, tickets, badges,
+certificates, licences, game items. An item is an ordinary holding of the network's token standard
+with amount 1, so wallets that support Token Standard V2 can hold, show and transfer it, and venues
+can settle it against payment.
+
+This repository implements
+[CIP-0133](https://github.com/canton-foundation/cips/blob/main/cip-0133/cip-0133.md), "Canton NFT
+Profile on Token Standard V2", which is approved. It contains:
+
+- the `Nft` interface that every item implements;
+- a reference implementation in Daml, Canton's language for contracts, that you can use as it is;
+- helpers and a conformance suite for your own implementation;
+- a registry server that gives wallets what they need to accept and transfer items;
+- a TypeScript reader that turns ledger data into items for a wallet, with no dependencies.
+
+**It is for** issuers of unique items, and for developers of wallets, indexers and venues that
+handle them.
+
+**It is not for** several equal copies held as one balance: use an ordinary token instrument. It has
+no marketplace listings, escrow or royalties, and no metadata for a whole collection. The CIP has a
+[table of use cases](https://github.com/canton-foundation/cips/blob/main/cip-0133/cip-0133.md#10-use-cases-informative)
+and a list of what is
+[out of scope](https://github.com/canton-foundation/cips/blob/main/cip-0133/cip-0133.md#scope).
+
+## Choose your path
+
+| You want to                                       | Start with                                                                            |
+| ------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| Issue items with the reference implementation     | The [quickstart](#quickstart), then [docs/issuing.md](docs/issuing.md)                |
+| Write your own templates, or change the reference | [docs/implementing.md](docs/implementing.md)                                          |
+| Build a wallet, an indexer or a verifier          | [docs/wallets.md](docs/wallets.md), and the [TypeScript reader](nft-reader/README.md) |
+| Run a registry server                             | [reference-registry/README.md](reference-registry/README.md)                          |
+| Compare with ERC-721                              | [docs/erc721.md](docs/erc721.md)                                                      |
+
+## Quickstart
+
+You need Linux or macOS, Node.js 24, a JDK (21 or later), `git` and `curl`.
+
+```bash
+git clone https://github.com/Fairmint/canton-nft-profile.git
+cd canton-nft-profile
+npm ci
+npm run install-dpm-sdks   # the Daml SDK, into ~/.dpm; checks its SHA-256
+npm run build              # fetches the token-standard DARs, then builds every package
+cd generated/build/NftProfileQuickstart
+PATH="$HOME/.dpm/bin:$PATH" dpm test
+```
+
+The last command runs [`Quickstart.daml`](examples/quickstart/daml/Quickstart.daml) on a ledger in
+memory and prints `quickstart: ok`. The script goes through the life of an item. Its main steps:
+
+**1. Set up a registry.** The gallery proposes the rules of its registry. An independent operator
+approves, which creates them. The operator's signature on every item shows that the gallery did not
+create it outside these rules.
+
+```haskell
+approval <- submit operator $ exerciseCmd proposalCid NftRulesProposal_Approve with operator
+let Some rulesCid = approval.rulesCid
+```
+
+**2. Offer an item.** Nobody gets an item without consent: Alice receives an offer.
+
+```haskell
+let poster = NftItem with
+      instrumentId = nftInstrumentId gallery "posters" "1"
+      meta = Metadata (TextMap.fromList [(nftNameKey, "Poster 1")])
+      nft = NftView with
+        mode = NftMode_Transferable
+        uniqueness = Some NftUniqueness_Policy
+        revocable = Some False
+        supersedes = None
+offerCid <- submit gallery $ exerciseCmd rulesCid NftRules_OfferMint with
+  receiver = basicAccount alice
+  item = poster
+  collectionCid = None
+  requestedAt = now
+  executeBefore = tomorrow
+  reason = "Launch"
+```
+
+**3. Accept it.** Alice uses the token standard's own choice, so her wallet needs to know nothing
+about this package. The registry gives the wallet a copy of the rules contract (`disclose`) and a
+context that names it.
+
+```haskell
+submit (actAs alice <> disclose rulesDisclosure) $
+  exerciseCmd offerCid TransferInstruction_Accept with
+    actors = [alice]
+    extraArgs = contextNaming rulesCid
+```
+
+The script then transfers the poster to Bob, changes its content, burns it, issues two soulbound
+badges in one batch and revokes one. To start your own project from it, see
+[examples/quickstart](examples/quickstart/README.md).
+
+## Packages and package ids
+
+A Daml package is compiled to a DAR file. Its package id is a hash of its content, so the id shows
+that a contract runs exactly this code.
+
+| Directory               | What it is                                                                                                                                                                                                                  |
+| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `NftProfileApi`         | The `Nft` interface (CIP-0133, section 8)                                                                                                                                                                                   |
+| `NftProfileUtils`       | Helpers: ids, metadata, checks and events. No templates                                                                                                                                                                     |
+| `NftProfileReference`   | The reference implementation: registry, items, transfers and settlement                                                                                                                                                     |
+| `NftProfileConformance` | The conformance suite, a Daml Script library. Never uploaded to a ledger                                                                                                                                                    |
+| `CredentialRecordApi`   | The `Credential` interface of the draft [Credentials Standard](https://github.com/canton-foundation/cips/pull/204), copied unchanged from Splice so that an item can also be a credential. The packages above do not use it |
+| `reference-registry`    | The registry server, in TypeScript. It answers the token standard's HTTP API                                                                                                                                                |
+| `nft-reader`            | The reader, in TypeScript. It decodes items from the JSON Ledger API and says whether a wallet may offer a transfer                                                                                                         |
+| `Test`, `examples`      | The tests, and the quickstart                                                                                                                                                                                               |
+
+The two interface packages have a `fairmint-placeholder-` prefix until Splice, the project that
+maintains the token standard, publishes its own packages under the final names. The prefix keeps the
+two apart on a participant.
+
+| Package | Version | Package id | SHA-256 of the DAR | SDK |
+| --- | --- | --- | --- | --- |
+| `fairmint-placeholder-splice-api-token-non-fungible-v1` | 0.0.1 | `d5b22f5f1ff8f54e88068f7799205dc6078bff7b55123e6b13ce9a6e18af75a9` | `1fbf08756ff4d86a43ae67c562d0155a2cf3a2d22f3869b774875826dcb8d66b` | 3.4.10 |
+| `fairmint-placeholder-splice-api-credential-record-v1` | 0.0.1 | `91d3e010334fe872dca8e746e248694e2772263dbc3060061e2d9649e24f8734` | `60304e602ea8a34dee36775312182d12e22ad52035f6ae8f798ac9db5f9db322` | 3.4.10 |
+| `NftProfileUtils-v01` | 0.0.2 | `3d49c5d4057d3278186fd43c4ae63e7e56d328d6b57994eb65a8229d7c138308` | `89075bcf0c1f85d207564ba9ae64afdff090606dacd1e0dd61b92d8dd4c1d2b6` | 3.4.10 |
+| `NftProfileUtils-v01` | 0.1.0 | `b9f2582a1327a3c7976b0fffbc7f5a31d42761353b42b51c7c5182dbabfb0bf1` | `9fdf99c69bc4943f4b6b4685f119841cea77fe80566742ddc22b09e24f66454d` | 3.4.10 |
+| `NftProfileReference-v01` | 0.0.2 | `d69a59c7b8b9f594b93ccedbb174ef56642c2cc1ea0f1fcf48ae8b316302046b` | `ac32adeea835c3ff8dd08fcad7172bc28b3b8449c7817d3e2f342d8bac33b50c` | 3.4.10 |
+| `NftProfileReference-v01` | 0.1.0 | `39ff501d7b77f2c9ee7128b9567fa6f9c6885a85c79ff6b14e2c57e7aa0d5d7a` | `2ade08783c81e5a25b93ff50b4ae0916924bedfbec8eefad6e1cb15e3fdc6f78` | 3.4.10 |
+| `NftProfileConformance-v01` | 0.1.0 | `4339e7d068c026eb845ab232962417435ad8713339421aaa244c9abdca7ef84c` | `0d73e3d0f8a19f2555bb8603ead660a3aa09588e9a08978b34ff07d28080799b` | 3.4.10 |
+
+To upload the reference to a participant, take the DARs from `generated/build/*/.daml/dist/` and
+compare them with this table: `npm run check:package-ids`. The same table is in
+[`released-packages.json`](released-packages.json), and [CHANGELOG.md](CHANGELOG.md) says what
+changed.
+
+## What you can trust
+
+- **Consent.** No choice of the reference puts an item into an account that did not agree to it.
+- **Custody.** If an item is not revocable, its owner signs it, and the ledger refuses to move or
+  burn it without the owner. The registry can take back a revocable item alone.
+- **Content.** The registry can replace the content of any unlocked item without the owner.
+- **Soulbound items** cannot be transferred or settled. An item always moves whole.
+- **Uniqueness** is enforced by the ledger only in collections that declare it.
+- **An independent operator is essential.** The registry and all its operators together can create
+  contracts outside these rules. With no operator, the registry can do so alone.
+- **The registry server is off-ledger.** It decides what it lists and answers. It cannot move an
+  item.
+
+[TRUST-BOUNDARY.md](TRUST-BOUNDARY.md) has the details, and names the code behind each statement.
+
+## Conformance
+
+The conformance suite runs named checks against the choices of any implementation and reports each
+as passed, failed, warning or skipped. The reference passes it for transferable and soulbound items,
+each revocable and not revocable, and for enforced uniqueness.
+[docs/implementing.md](docs/implementing.md#run-the-conformance-suite) shows how to run it against
+yours. It tests what happens on the ledger: not the registry server, and not whether other code can
+create an item.
+
+## Build and test
+
+```bash
+npm ci
+npm run install-dpm-sdks
+npm run lint:daml          # deletes the built DARs, so run it before the build
+npm run build
+npm run check:package-ids  # compares the DARs with the table above
+npm test                   # builds again, then runs every Daml test
+(cd reference-registry && npm ci && npm run typecheck && npm test)
+(cd nft-reader && npm ci && npm run typecheck && npm test)
+```
+
+Built DARs are in `generated/build/<package>/.daml/dist/`. The token-standard DARs come from
+[canton-network/splice](https://github.com/canton-network/splice) at the commit in
+[`splice-dars.json`](splice-dars.json), with their SHA-256 checked.
+
+Other tests need a local Canton network in Docker: see the
+[registry server's tests](reference-registry/README.md#tests) and the
+[end-to-end evidence run](docs/evidence-run.md).
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Report a vulnerability as [SECURITY.md](SECURITY.md) says,
+not in a public issue. [MAINTAINERS.md](MAINTAINERS.md) describes how a version is released.
+
+## License
+
+The code is licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for attribution.

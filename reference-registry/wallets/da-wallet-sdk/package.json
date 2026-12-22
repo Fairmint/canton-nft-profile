@@ -1,0 +1,23 @@
+{
+  "name": "nft-profile-da-wallet-sdk-adapter",
+  "version": "0.0.1",
+  "private": true,
+  "description": "Holder-side adapter that drives the NFT Profile reference registry through Digital Asset's @canton-network/wallet-sdk (Token Standard V2), with a LocalNet run.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "test:localnet": "node --test test/localnet.integration.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@canton-network/core-token-standard-service": "2.4.0",
+    "@canton-network/wallet-sdk": "1.7.0"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.2",
+    "typescript": "6.0.3"
+  },
+  "engines": {
+    "node": ">=24"
+  }
+}

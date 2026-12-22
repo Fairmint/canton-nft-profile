@@ -1,0 +1,29 @@
+{
+  "name": "canton-nft-profile",
+  "version": "0.0.1",
+  "private": true,
+  "description": "Canton NFT Profile on Token Standard V2: the Nft interface, utils, reference implementation, conformance suite and reference registry server.",
+  "license": "Apache-2.0",
+  "scripts": {
+    "install-dpm-sdks": "bash scripts/install-dpm-sdks.sh",
+    "sync-splice-dars": "canton-dev-tools sync-splice-dars",
+    "prepare-build": "canton-dev-tools prepare-build",
+    "prebuild": "npm run sync-splice-dars && npm run prepare-build",
+    "build": "cd generated/build && PATH=\"$HOME/.dpm/bin:$PATH\" dpm build --all",
+    "pretest": "npm run sync-splice-dars && npm run prepare-build",
+    "test": "cd generated/build && PATH=\"$HOME/.dpm/bin:$PATH\" dpm build --all && (cd Test && PATH=\"$HOME/.dpm/bin:$PATH\" dpm test --show-coverage --color) && (cd NftProfileQuickstart && PATH=\"$HOME/.dpm/bin:$PATH\" dpm test --color)",
+    "check:package-ids": "node scripts/check-package-ids.mjs",
+    "prelint:daml": "npm run sync-splice-dars && npm run prepare-build",
+    "lint:daml": "EXIT_CODE=0; for pkg in fairmint-placeholder-splice-api-token-non-fungible-v1 fairmint-placeholder-splice-api-credential-record-v1 NftProfileUtils-v01 NftProfileReference-v01 NftProfileConformance-v01 Test NftProfileQuickstart; do echo \"Linting $pkg...\"; (cd generated/build/$pkg && PATH=\"$HOME/.dpm/bin:$PATH\" dpm damlc lint) || EXIT_CODE=1; done; exit $EXIT_CODE",
+    "localnet": "CANTON_LOCALNET_AUTH_MODE=shared-secret FAIRMINT_TEST_SHARED_SECRET=unsafe canton-dev-tools",
+    "localnet:start": "npm run --silent localnet -- start",
+    "localnet:readiness": "npm run --silent localnet -- readiness",
+    "localnet:teardown": "npm run --silent localnet -- teardown"
+  },
+  "devDependencies": {
+    "@fairmint/canton-dev-tools": "0.2.8"
+  },
+  "engines": {
+    "node": ">=24"
+  }
+}

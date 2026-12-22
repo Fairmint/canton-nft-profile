@@ -55,7 +55,7 @@ const REFERENCE_MODULE = 'Nft.Profile.Reference';
 
 /** The templates the server reads, by entity name. */
 export type ReferenceTemplate =
-  'NftRules' | 'NftHolding' | 'NftTransferInstruction' | 'NftAllocation' | 'NftAllocatedItem';
+  'NftRules' | 'NftHolding' | 'NftTransferInstruction' | 'NftPreapproval' | 'NftAllocation' | 'NftAllocatedItem';
 
 /** The Daml package and module that hold the templates. A renamed copy of the reference package has its own. */
 export interface TemplateNames {
@@ -81,6 +81,9 @@ export function isReferenceTemplate(
 
 /** `rulesContextKey`: the registry's `NftRules`, which the transfer-instruction and allocation choices read. */
 export const RULES_CONTEXT_KEY = 'nft-profile-reference/rules';
+
+/** `preapprovalContextKey`: the receiver's `NftPreapproval`, which the transfer factory uses to complete a transfer. */
+export const PREAPPROVAL_CONTEXT_KEY = 'nft-profile-reference/preapproval';
 
 /**
  * `settlementBatchContextKey`. Only `SettlementFactory_SettleBatch` builds it, on the ledger, so the server never
@@ -184,6 +187,16 @@ export interface NftTransferInstruction {
   operators: Party[];
   transfer: Transfer;
   mintItem: NftItem | null;
+}
+
+/** A receiver's consent in advance; `null` lists cover everything. Versions before 0.1.0 have no such template. */
+export interface NftPreapproval {
+  admin: Party;
+  account: Account;
+  operators: Party[] | null;
+  collectionIds: string[] | null;
+  coversTransfers: boolean;
+  expiresAt: string | null;
 }
 
 /** The part of `AllocationV2.TransferLegSide` the server reads. */

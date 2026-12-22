@@ -33,7 +33,8 @@ class FakeJsonApi {
     return this.requests.filter((request) => request.path === path);
   }
 
-  private readonly fetch = (async (input: string, init: RequestInit) => {
+  readonly fetch = (async (input: string, init: RequestInit) => {
+    init.signal?.throwIfAborted();
     const path = new URL(input).pathname;
     const body = init.body === undefined ? undefined : JSON.parse(String(init.body));
     this.requests.push({ path, body, headers: init.headers as Record<string, string> });
@@ -164,6 +165,22 @@ describe('JsonApiLedger: active contracts', () => {
     assert.equal(contract?.createdEventBlob, '');
     assert.equal(api.requestsTo('/v2/state/ledger-end').length, 0);
     assert.equal(api.requestsTo('/v2/state/active-contracts-page')[0]?.body.activeAtOffset, 7);
+  });
+
+  it('stops reading pages when the signal aborts', async () => {
+    const stop = new AbortController();
+    const api = new FakeJsonApi(posters(450));
+    const ledger = new JsonApiLedger({
+      url: 'http://ledger',
+      adminParty: ADMIN,
+      fetch: (async (input: string, init: RequestInit) => {
+        const response = await api.fetch(input, init);
+        if (input.endsWith('active-contracts-page')) stop.abort();
+        return response;
+      }) as typeof fetch,
+    });
+    await assert.rejects(ledger.activeContracts(templateRef('NftHolding'), { signal: stop.signal }), LedgerError);
+    assert.equal(api.requestsTo('/v2/state/active-contracts-page').length, 1);
   });
 
   it('falls back to the unpaged endpoint on a node without the page endpoint, up to the node limit', async () => {

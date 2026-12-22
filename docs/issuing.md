@@ -12,6 +12,7 @@ the test that shows them.
 - [Choose how uniqueness is upheld](#choose-how-uniqueness-is-upheld)
 - [Choose ids and content](#choose-ids-and-content)
 - [Issue items](#issue-items)
+- [Pre-approval](#pre-approval)
 - [Sell an item](#sell-an-item)
 - [Change content, revoke and burn](#change-content-revoke-and-burn)
 - [Close lapsed offers and transfers](#close-lapsed-offers-and-transfers)
@@ -133,7 +134,8 @@ meta = Metadata with
 ## Issue items
 
 An item is issued as an offer that the receiver accepts, so nobody gets an item without consent. The
-offer has a deadline, `executeBefore`.
+offer has a deadline, `executeBefore`. A receiver can also agree in advance: see
+[Pre-approval](#pre-approval).
 
 `NftRules_OfferMint` offers one item. `NftRules_OfferMints` offers several in one transaction, to
 one or many receivers, with one deadline. This offers two items of an enforced collection:
@@ -141,8 +143,8 @@ one or many receivers, with one deadline. This offers two items of an enforced c
 ```haskell
 batch <- submit gallery $ exerciseCmd newRulesCid NftRules_OfferMints with
   offers =
-    [ NftMintOffer (basicAccount alice) (badge 1)
-    , NftMintOffer (basicAccount bob) (badge 2) ]
+    [ NftMintOffer (basicAccount alice) (badge 1) None
+    , NftMintOffer (basicAccount bob) (badge 2) None ]
   collectionCids = declared.collectionCids
   requestedAt = now
   executeBefore = tomorrow
@@ -154,6 +156,57 @@ The result has the new records, for the next batch. One refused offer refuses th
 
 How many items fit in one transaction depends on their content and on the network's limits. Measure
 it with your own items.
+
+## Pre-approval
+
+A holder can agree in advance, so that your items arrive without an accept step. The holder's wallet
+creates an `NftPreapproval` with one create command:
+
+```haskell
+preapprovalCid <- submit alice $ createCmd NftPreapproval with
+  admin = gallery
+  account = basicAccount alice
+  operators = Some [operator]
+  collectionIds = Some ["posters"]
+  coversTransfers = False
+  expiresAt = None
+```
+
+- `operators` limits it to items that exactly these operators sign. `None` accepts any, or none: you
+  alone could then deliver an item that no operator signed, even with the id of an item you already
+  issued. Tell holders your operators. After a change of operators, ask the holders that named the
+  old ones for new pre-approvals.
+- `collectionIds` limits it to these collections. `None` covers all your collections, also later
+  ones.
+- `coversTransfers = True` also covers transfers from other holders of your items. Mints are always
+  covered.
+- It works until `expiresAt`, if set, and until the holder exercises `NftPreapproval_Cancel`. You
+  cannot create, change or extend one. For an account with a provider, the owner and the provider
+  create it together, and either of them can cancel it.
+
+Name it in `preapprovalCid` of `NftRules_OfferMint`, or of an offer in `NftRules_OfferMints`. The
+offer is then created and accepted in one transaction that you submit alone. `holdingCids` in the
+result of `NftRules_OfferMints` names the new holdings.
+
+For a transfer, the [registry server](../reference-registry/README.md#transfer-kinds-and-refusals)
+looks for a pre-approval that covers it. It answers `direct`, names the pre-approval in the choice
+context under `nft-profile-reference/preapproval`, and discloses it to the sender. You can also
+exercise `NftPreapproval_Accept` yourself, for an offer or a covered transfer that is still open.
+
+If you name none, the receiver gets an offer as usual. The whole transaction fails if:
+
+- you name one that has expired, was cancelled or does not fit. So look for a valid one before each
+  mint.
+- a participant of the receiving account's owner or provider is down. It must confirm, which it need
+  not for an offer. In a batch, one such receiver stops every item. So keep batches with
+  pre-approvals small, and send an offer to a receiver whose participant does not answer.
+
+Who sees a pre-approval: its account's parties and you, always. When it is used, your operators and
+the sender of the transfer also see its terms. Anyone who can ask your server for that transfer gets
+them too.
+
+A holder that pre-approves relies on you for what arrives, soulbound and revocable items included.
+[`TestPreapproval.daml`](../Test/daml/NftConformance/TestPreapproval.daml) shows every case.
 
 ## Sell an item
 

@@ -78,6 +78,7 @@ offerCid <- submit gallery $ exerciseCmd rulesCid NftRules_OfferMint with
   requestedAt = now
   executeBefore = tomorrow
   reason = "Launch"
+  preapprovalCid = None
 ```
 
 **3. Accept it.** Alice uses the token standard's own choice, so her wallet needs to know nothing
@@ -122,7 +123,7 @@ two apart on a participant.
 | `NftProfileUtils-v01` | 0.0.2 | `3d49c5d4057d3278186fd43c4ae63e7e56d328d6b57994eb65a8229d7c138308` | `89075bcf0c1f85d207564ba9ae64afdff090606dacd1e0dd61b92d8dd4c1d2b6` | 3.4.10 |
 | `NftProfileUtils-v01` | 0.1.0 | `b9f2582a1327a3c7976b0fffbc7f5a31d42761353b42b51c7c5182dbabfb0bf1` | `9fdf99c69bc4943f4b6b4685f119841cea77fe80566742ddc22b09e24f66454d` | 3.4.10 |
 | `NftProfileReference-v01` | 0.0.2 | `d69a59c7b8b9f594b93ccedbb174ef56642c2cc1ea0f1fcf48ae8b316302046b` | `ac32adeea835c3ff8dd08fcad7172bc28b3b8449c7817d3e2f342d8bac33b50c` | 3.4.10 |
-| `NftProfileReference-v01` | 0.1.0 | `39ff501d7b77f2c9ee7128b9567fa6f9c6885a85c79ff6b14e2c57e7aa0d5d7a` | `2ade08783c81e5a25b93ff50b4ae0916924bedfbec8eefad6e1cb15e3fdc6f78` | 3.4.10 |
+| `NftProfileReference-v01` | 0.1.0 | `c1aa59a6edb5ddb305016d91d938fc8f2d8890caf603c7397c49e39b38240f47` | `1ec601b233cf7bb2359b01e93b478481be57c81f9a0c0547a7cc7a7d857939f1` | 3.4.10 |
 | `NftProfileConformance-v01` | 0.1.0 | `4339e7d068c026eb845ab232962417435ad8713339421aaa244c9abdca7ef84c` | `0d73e3d0f8a19f2555bb8603ead660a3aa09588e9a08978b34ff07d28080799b` | 3.4.10 |
 
 To upload the reference to a participant, take the DARs from `generated/build/*/.daml/dist/` and
@@ -132,7 +133,8 @@ changed.
 
 ## What you can trust
 
-- **Consent.** No choice of the reference puts an item into an account that did not agree to it.
+- **Consent.** No choice of the reference puts an item into an account that did not agree to it, for
+  the item or in advance.
 - **Custody.** If an item is not revocable, its owner signs it, and the ledger refuses to move or
   burn it without the owner. The registry can take back a revocable item alone.
 - **Content.** The registry can replace the content of any unlocked item without the owner.

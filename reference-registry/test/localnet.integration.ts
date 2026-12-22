@@ -9,6 +9,9 @@
  * - Transfers of a held item (a transferable poster), which lock the sender's holding: the receiver accepts one and
  *   rejects one, the sender withdraws one. The receiver does not see the locked holding, so these show its disclosure
  *   is enough.
+ * - A pre-approval, which the holder creates and cancels alone: the registry's mint and another holder's transfer arrive
+ *   without an accept. After the cancel a transfer is an offer again, and a mint that names the pre-approval is
+ *   refused.
  *
  * Each wallet submits as its own ledger user, which has rights to act as its one party and nothing else, with `actAs`
  * its party and no `readAs`. The registry admin and operator stay on the first participant. The holders are allocated
@@ -314,8 +317,50 @@ class Wallet {
     return context;
   }
 
-  /** Offers a held item to another account through the registry's V2 transfer factory, with only the sender's actors. */
-  async offer(admin: string, instrumentId: string, receiver: string): Promise<void> {
+  /** Pre-approves the registry for one collection, transfers included; needs no registry server. */
+  async preapprove(admin: string, operators: string[], collectionId: string): Promise<string> {
+    const created = await this.connection.submit(
+      [this.party],
+      [
+        {
+          CreateCommand: {
+            templateId: templateRef('NftPreapproval'),
+            createArguments: {
+              admin,
+              account: account(this.party),
+              operators,
+              collectionIds: [collectionId],
+              coversTransfers: true,
+              expiresAt: null,
+            },
+          },
+        },
+      ]
+    );
+    return createdEvents(created)[0].contractId as string;
+  }
+
+  async cancelPreapproval(preapprovalCid: string): Promise<void> {
+    await this.connection.submit(
+      [this.party],
+      [
+        {
+          ExerciseCommand: {
+            templateId: templateRef('NftPreapproval'),
+            contractId: preapprovalCid,
+            choice: 'NftPreapproval_Cancel',
+            choiceArgument: { party: this.party },
+          },
+        },
+      ]
+    );
+  }
+
+  /**
+   * Sends a held item to another account through the registry's V2 transfer factory, with only the sender's actors, and
+   * expects the registry to announce the given kind of transfer.
+   */
+  async send(admin: string, instrumentId: string, receiver: string, kind: 'offer' | 'direct'): Promise<Context> {
     const holdingCid = await this.holdingOf(instrumentId);
     assert.ok(holdingCid !== undefined, `${instrumentId} is held`);
     const now = Date.now();
@@ -330,13 +375,15 @@ class Wallet {
       meta: noMeta,
     };
     const actors = [this.party];
-    const factory = await eventually(() =>
-      this.registry('/registry/transfer-instruction/v2/transfer-factory', {
+    // The registry reads the admin's participant, which may see the holding or pre-approval a moment later.
+    const factory = await eventually(async () => {
+      const answer = await this.registry('/registry/transfer-instruction/v2/transfer-factory', {
         choiceArguments: { transfer, actors, extraArgs: { context: { values: {} }, meta: noMeta } },
         excludeDebugFields: true,
-      })
-    );
-    assert.equal(factory.transferKind, 'offer');
+      });
+      assert.equal(answer.transferKind, kind);
+      return answer;
+    });
     await this.connection.submit(
       [this.party],
       [
@@ -355,6 +402,7 @@ class Wallet {
       ],
       factory.choiceContext.disclosedContracts
     );
+    return factory.choiceContext;
   }
 }
 
@@ -366,6 +414,7 @@ describe('LocalNet: wallets accept, reject and withdraw through the reference re
   const skip = reason ?? false;
 
   let admin = '';
+  let operator = '';
   let rulesCid = '';
   let registryUrl = '';
   let server: ReturnType<typeof createRegistryServer> | undefined;
@@ -373,43 +422,48 @@ describe('LocalNet: wallets accept, reject and withdraw through the reference re
   let alice: Wallet;
   let bob: Wallet;
 
-  /** A mint offer from the registry to a holder; returns the instrument id. */
-  async function offerMint(receiver: string, collectionId: string, mode: 'NftMode_Soulbound' | 'NftMode_Transferable') {
+  type Mode = 'NftMode_Soulbound' | 'NftMode_Transferable';
+
+  /** Submits a mint offer as the registry alone, which completes at once with a pre-approval; returns its item's id. */
+  async function submitMint(receiver: string, collectionId: string, mode: Mode, preapprovalCid: string | null) {
     const instrumentId = `${NFT_ID_NAMESPACE}${collectionId}/${randomUUID()}`;
     const now = Date.now();
-    await eventually(() =>
-      ADMIN_CONNECTION.submit(
-        [admin],
-        [
-          {
-            ExerciseCommand: {
-              templateId: templateRef('NftRules'),
-              contractId: rulesCid,
-              choice: 'NftRules_OfferMint',
-              choiceArgument: {
-                receiver: account(receiver),
-                item: {
-                  instrumentId: { admin, id: instrumentId },
-                  meta: { values: { [NFT_NAME_KEY]: `Integration ${collectionId}` } },
-                  nft: {
-                    mode,
-                    uniqueness: 'NftUniqueness_Policy',
-                    revocable: mode === 'NftMode_Soulbound' ? true : null,
-                    supersedes: null,
-                  },
+    await ADMIN_CONNECTION.submit(
+      [admin],
+      [
+        {
+          ExerciseCommand: {
+            templateId: templateRef('NftRules'),
+            contractId: rulesCid,
+            choice: 'NftRules_OfferMint',
+            choiceArgument: {
+              receiver: account(receiver),
+              item: {
+                instrumentId: { admin, id: instrumentId },
+                meta: { values: { [NFT_NAME_KEY]: `Integration ${collectionId}` } },
+                nft: {
+                  mode,
+                  uniqueness: 'NftUniqueness_Policy',
+                  revocable: mode === 'NftMode_Soulbound' ? true : null,
+                  supersedes: null,
                 },
-                collectionCid: null,
-                requestedAt: new Date(now - 60_000).toISOString(),
-                executeBefore: new Date(now + DAY).toISOString(),
-                reason: 'integration test',
               },
+              collectionCid: null,
+              requestedAt: new Date(now - 60_000).toISOString(),
+              executeBefore: new Date(now + DAY).toISOString(),
+              reason: 'integration test',
+              preapprovalCid,
             },
           },
-        ]
-      )
+        },
+      ]
     );
     return instrumentId;
   }
+
+  /** A mint offer from the registry to a holder; returns the instrument id. */
+  const offerMint = async (receiver: string, collectionId: string, mode: Mode) =>
+    eventually(() => submitMint(receiver, collectionId, mode, null));
 
   /** A transferable item held by Alice. */
   async function posterHeldByAlice(): Promise<string> {
@@ -427,7 +481,7 @@ describe('LocalNet: wallets accept, reject and withdraw through the reference re
       await connection.call('POST', '/v2/packages', dar, 'application/octet-stream');
     }
     admin = await ADMIN_CONNECTION.allocateParty('nft-registry');
-    const operator = await ADMIN_CONNECTION.allocateParty('nft-operator');
+    operator = await ADMIN_CONNECTION.allocateParty('nft-operator');
     for (const party of [admin, operator]) await ADMIN_CONNECTION.grantActAs(ADMIN_USER_ID, party);
     const aliceParty = await HOLDER_PARTICIPANT.allocateParty('nft-holder-a');
     const bobParty = await HOLDER_PARTICIPANT.allocateParty('nft-holder-b');
@@ -515,7 +569,7 @@ describe('LocalNet: wallets accept, reject and withdraw through the reference re
 
   it('the receiver of a transfer accepts with the locked holding it does not see disclosed', { skip }, async () => {
     const instrumentId = await posterHeldByAlice();
-    await alice.offer(admin, instrumentId, bob.party);
+    await alice.send(admin, instrumentId, bob.party, 'offer');
     const transferCid = await bob.instructionOf(instrumentId);
     const context = await bob.decide(transferCid, 'accept');
     assert.deepEqual(context.disclosedContracts.map(isRules), [true, false]);
@@ -530,17 +584,46 @@ describe('LocalNet: wallets accept, reject and withdraw through the reference re
     async () => {
       const instrumentId = await posterHeldByAlice();
 
-      await alice.offer(admin, instrumentId, bob.party);
+      await alice.send(admin, instrumentId, bob.party, 'offer');
       const rejected = await bob.decide(await bob.instructionOf(instrumentId), 'reject');
       assert.deepEqual(rejected.disclosedContracts.map(isHolding), [false, true]);
       assert.ok((await alice.holdingOf(instrumentId)) !== undefined);
 
-      await alice.offer(admin, instrumentId, bob.party);
+      await alice.send(admin, instrumentId, bob.party, 'offer');
       await alice.decide(await alice.instructionOf(instrumentId), 'withdraw');
       assert.ok((await alice.holdingOf(instrumentId)) !== undefined);
       assert.equal(await bob.holdingOf(instrumentId), undefined);
     }
   );
+
+  it('a pre-approved receiver gets a mint and a transfer without an accept, until it cancels', { skip }, async () => {
+    const preapprovalCid = await bob.preapprove(admin, [operator], 'posters');
+    const mint = async () => submitMint(bob.party, 'posters', 'NftMode_Transferable', preapprovalCid);
+
+    const minted = await eventually(mint);
+    await eventually(async () => assert.ok((await bob.holdingOf(minted)) !== undefined));
+    await assert.rejects(bob.instructionOf(minted), { name: 'AssertionError', actual: 0, expected: 1 });
+
+    const sent = await posterHeldByAlice();
+    const context = await alice.send(admin, sent, bob.party, 'direct');
+    assert.deepEqual(context.disclosedContracts.map(isRules), [true, false]);
+    assert.equal(context.disclosedContracts[1]?.contractId, preapprovalCid);
+    await eventually(async () => assert.ok((await bob.holdingOf(sent)) !== undefined));
+    assert.equal(await alice.holdingOf(sent), undefined);
+
+    await bob.cancelPreapproval(preapprovalCid);
+    assert.ok((await bob.holdingOf(minted)) !== undefined);
+
+    const offered = await posterHeldByAlice();
+    await alice.send(admin, offered, bob.party, 'offer');
+    const offerCid = await eventually(() => bob.instructionOf(offered));
+    assert.equal(await bob.holdingOf(offered), undefined);
+    await bob.decide(offerCid, 'accept');
+    assert.ok((await bob.holdingOf(offered)) !== undefined);
+
+    // The registry's participant has seen the cancel: it answered with an offer.
+    await assert.rejects(mint(), /CONTRACT_NOT_FOUND|CONTRACT_NOT_ACTIVE|INACTIVE_CONTRACTS/);
+  });
 });
 
 describe('LocalNet: the Milestone 1 evidence run and the reviewer-pack verifier', async () => {

@@ -28,7 +28,7 @@ compares it with the DARs you built.
 | `NftProfileUtils-v01` | 0.0.2 | `3d49c5d4057d3278186fd43c4ae63e7e56d328d6b57994eb65a8229d7c138308` | `89075bcf0c1f85d207564ba9ae64afdff090606dacd1e0dd61b92d8dd4c1d2b6` | 3.4.10 |
 | `NftProfileUtils-v01` | 0.1.0 | `b9f2582a1327a3c7976b0fffbc7f5a31d42761353b42b51c7c5182dbabfb0bf1` | `9fdf99c69bc4943f4b6b4685f119841cea77fe80566742ddc22b09e24f66454d` | 3.4.10 |
 | `NftProfileReference-v01` | 0.0.2 | `d69a59c7b8b9f594b93ccedbb174ef56642c2cc1ea0f1fcf48ae8b316302046b` | `ac32adeea835c3ff8dd08fcad7172bc28b3b8449c7817d3e2f342d8bac33b50c` | 3.4.10 |
-| `NftProfileReference-v01` | 0.1.0 | `39ff501d7b77f2c9ee7128b9567fa6f9c6885a85c79ff6b14e2c57e7aa0d5d7a` | `2ade08783c81e5a25b93ff50b4ae0916924bedfbec8eefad6e1cb15e3fdc6f78` | 3.4.10 |
+| `NftProfileReference-v01` | 0.1.0 | `c1aa59a6edb5ddb305016d91d938fc8f2d8890caf603c7397c49e39b38240f47` | `1ec601b233cf7bb2359b01e93b478481be57c81f9a0c0547a7cc7a7d857939f1` | 3.4.10 |
 | `NftProfileConformance-v01` | 0.1.0 | `4339e7d068c026eb845ab232962417435ad8713339421aaa244c9abdca7ef84c` | `0d73e3d0f8a19f2555bb8603ead660a3aa09588e9a08978b34ff07d28080799b` | 3.4.10 |
 
 ## 0.1.0
@@ -46,6 +46,11 @@ compares it with the DARs you built.
   so that they are not needed again for each item.
 - `NftRules_DeclareCollections` and `NftRules_OfferMints` do several collections or mint offers in
   one transaction. A batch updates the uniqueness record of each collection once.
+- `NftPreapproval` lets a holder agree in advance to receive a registry's items, limited to named
+  operators, to some collections and until an expiry if the holder wants. A mint that names it
+  arrives without an accept step, and so does a transfer if it covers transfers. Without one, a mint
+  is still an offer. The registry server finds the receiver's pre-approval for a transfer and
+  answers `transferKind` `direct`.
 - `NftTransferInstruction_Expire` lets the registry close a transfer or mint offer that has passed
   its `executeBefore`. The item of a transfer is unlocked in its sender's account.
 - A pending transfer has a new field `item`, so the receiver can read what it is offered. The
@@ -114,7 +119,7 @@ on which some participants have only 0.0.2 has not been tested.
 Behaviour that existing clients can notice:
 
 - `NftRules_OfferMint` exercises `NftCollection_ReserveAll` on the uniqueness record, not
-  `NftCollection_Reserve`. Its arguments and result are the same.
+  `NftCollection_Reserve`. It has a new optional argument, `preapprovalCid`. Its result is the same.
 - The `createdAt` of an allocation is the `requestedAt` its authorizer gave, not the ledger time.
 - The `meta` of a transfer instruction's view is no longer empty.
 - Some refusal texts are different.
@@ -128,6 +133,8 @@ Daml code imports them:
   `Time -> Optional Lock -> Bool`. Drop the time argument and bind the result with `<-`.
 - `Nft.Profile.Reference.returnToSender` takes an action that returns the event log, instead of the
   choice's `ExtraArgs`. Pass `eventLogFromContext admin extraArgs` for the old behaviour.
+- A `with` block for `NftRules_OfferMint` must set the new field `preapprovalCid`. Use `None` for an
+  offer.
 - `nftViewProblems` moved from `Nft.Profile.Reference` to `Nft.Profile.Utils`.
 - An `Adapter` written for a copy of the conformance suite from before this release does not
   compile. `offerMint` takes an account, `transferFactory`, `allocationFactory` and

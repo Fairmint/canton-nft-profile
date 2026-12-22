@@ -3,14 +3,15 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { RULES_CONTEXT_KEY, type Account, type NftAllocation } from '../src/daml.ts';
-import type { ActiveContractsOptions } from '../src/ledger.ts';
+import { RULES_CONTEXT_KEY, type Account, type NftAllocation, type NftPreapproval } from '../src/daml.ts';
+import { LedgerError, type ActiveContract, type ActiveContractsOptions } from '../src/ledger.ts';
 import {
   INSTRUMENT_NOT_FOUND,
   REGISTRY_SUPPORTED_APIS,
   Registry,
   RegistryError,
   SOULBOUND_SUPPORTED_APIS,
+  disclose,
   instrumentOf,
   type Instrument,
   type InstrumentQuery,
@@ -33,6 +34,7 @@ import {
   instrumentIdText,
   mintOffer,
   pendingTransfer,
+  preapproval,
   rules,
 } from './fixtures.ts';
 
@@ -302,6 +304,119 @@ describe('transfer factory', () => {
       (await r.transferFactory('v2', v2TransferRequest('h-cert', BURN_ACCOUNT, [ALICE]), true)).transferKind,
       'direct'
     );
+  });
+
+  describe('with a pre-approval of the receiver', () => {
+    const withPreapprovals = (...preapprovals: ActiveContract[]) =>
+      registry(new FakeLedger([...ledger().contracts, ...preapprovals]));
+    const send = (r: Registry, receiver = basic(BOB)) =>
+      r.transferFactory('v2', v2TransferRequest('h-1', receiver, [ALICE]), true);
+
+    it('answers direct, names the pre-approval in the context and discloses it', async () => {
+      const r = withPreapprovals(preapproval('p-1', BOB));
+      const v1 = {
+        choiceArguments: {
+          ...v2TransferRequest('h-1', basic(BOB), [ALICE]).choiceArguments,
+          expectedAdmin: ADMIN,
+          transfer: {
+            ...v2TransferRequest('h-1', basic(BOB), [ALICE]).choiceArguments.transfer,
+            sender: ALICE,
+            receiver: BOB,
+          },
+        },
+      };
+      for (const result of [await send(r), await r.transferFactory('v1', v1, true)]) {
+        assert.equal(result.factoryId, 'rules-1');
+        assert.equal(result.transferKind, 'direct');
+        assert.deepEqual(result.choiceContext, {
+          choiceContextData: {
+            values: { 'nft-profile-reference/preapproval': { tag: 'AV_ContractId', value: 'p-1' } },
+          },
+          disclosedContracts: [rules('rules-1'), preapproval('p-1', BOB)].map((contract) => disclose(contract, true)),
+        });
+      }
+    });
+
+    it('answers with an offer when the pre-approval does not cover the transfer', async () => {
+      // The registry's clock is 12:00:00.
+      const limits: Record<string, Partial<NftPreapproval>> = {
+        'mints only': { coversTransfers: false },
+        'another collection': { collectionIds: ['certificates'] },
+        'other operators': { operators: [] },
+        'another account of the owner': { account: { ...basic(BOB), id: 'custody-1' } },
+        'another receiver': { account: basic(ALICE) },
+        'another registry': { admin: OTHER_ADMIN },
+        expired: { expiresAt: '2026-11-15T11:00:00Z' },
+        'about to expire': { expiresAt: '2026-11-15T12:00:30Z' },
+      };
+      for (const [label, limit] of Object.entries(limits)) {
+        const result = await send(withPreapprovals(preapproval('p-1', BOB, limit)));
+        assert.equal(result.transferKind, 'offer', label);
+        assert.deepEqual(result.choiceContext.choiceContextData, { values: {} }, label);
+        assert.equal(result.choiceContext.disclosedContracts.length, 1, label);
+      }
+    });
+
+    it('finds one within its limits, with absent fields read as null, and prefers the one valid longest', async () => {
+      const named = async (r: Registry) => {
+        const { choiceContextData } = (await send(r)).choiceContext;
+        return choiceContextData.values['nft-profile-reference/preapproval']?.value;
+      };
+      const exact = { operators: [OPERATOR], collectionIds: ['posters'], expiresAt: '2026-11-15T12:05:00Z' };
+      assert.equal(await named(withPreapprovals(preapproval('p-exact', BOB, exact))), 'p-exact');
+      const later = preapproval('p-later', BOB, { expiresAt: '2026-11-16T00:00:00Z' });
+      assert.equal(await named(withPreapprovals(preapproval('p-exact', BOB, exact), later)), 'p-later');
+      const sparse = preapproval('p-sparse', BOB);
+      for (const field of ['operators', 'collectionIds', 'expiresAt'] as const) {
+        delete (sparse.payload as Partial<NftPreapproval>)[field];
+      }
+      assert.equal(await named(withPreapprovals(sparse, later)), 'p-sparse');
+    });
+
+    it('uses none for a burn or when the receiver acts', async () => {
+      const r = withPreapprovals(preapproval('p-1', BOB));
+      for (const [receiver, actors] of [
+        [BURN_ACCOUNT, [ALICE]],
+        [basic(BOB), [ALICE, BOB]],
+      ] as const) {
+        const result = await r.transferFactory('v2', v2TransferRequest('h-1', receiver, [...actors]), true);
+        assert.equal(result.transferKind, 'direct');
+        assert.deepEqual(result.choiceContext.choiceContextData, { values: {} });
+      }
+    });
+
+    it('answers with an offer when the ledger does not return the pre-approvals', async (t) => {
+      const logged = t.mock.method(console, 'error', () => undefined);
+      class LimitedLedger extends FakeLedger {
+        override async activeContracts(templateRef: string): Promise<ActiveContract[]> {
+          if (templateRef.endsWith(':NftPreapproval')) throw new LedgerError('active-contracts: HTTP 413', 413);
+          return super.activeContracts(templateRef);
+        }
+      }
+      const result = await send(registry(new LimitedLedger(ledger().contracts)));
+      assert.equal(result.transferKind, 'offer');
+      assert.equal(logged.mock.callCount(), 1);
+    });
+
+    it('answers with an offer when reading the pre-approvals takes too long', async (t) => {
+      t.mock.method(console, 'error', () => undefined);
+      const timer = t.mock.method(AbortSignal, 'timeout', () => AbortSignal.abort());
+      class SlowLedger extends FakeLedger {
+        override async activeContracts(
+          templateRef: string,
+          options?: ActiveContractsOptions
+        ): Promise<ActiveContract[]> {
+          if (options?.signal?.aborted) throw new LedgerError('active-contracts-page: aborted');
+          return super.activeContracts(templateRef);
+        }
+      }
+      const result = await send(registry(new SlowLedger([...ledger().contracts, preapproval('p-1', BOB)])));
+      assert.equal(result.transferKind, 'offer');
+      assert.deepEqual(
+        timer.mock.calls.map((call) => call.arguments),
+        [[5_000]]
+      );
+    });
   });
 
   it('refuses a soulbound transfer, a self-transfer, a foreign admin and an unknown holding', async () => {

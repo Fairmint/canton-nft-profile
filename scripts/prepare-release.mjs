@@ -9,7 +9,7 @@
  * The version is the newest section of `CHANGELOG.md`. Its text is `release-notes/<version>.md`, with a table of the
  * DARs added. The files must be those of `released-packages.json`, each entry marked `"released": true`. A release is
  * always of a commit on `main`: a pushed tag must be the version's, and a release started by hand must not have one
- * yet.
+ * yet, except on the same commit, where an earlier run stopped halfway.
  */
 
 import { execFileSync } from 'node:child_process';
@@ -25,8 +25,8 @@ function refProblems(tag) {
   if (event === 'pull_request') return [];
   if (event === 'workflow_dispatch') {
     if (ref !== 'refs/heads/main') return [`start the workflow on main, not on ${ref}`];
-    if (git('tag', '--list', tag) !== '') return [`${tag} exists already: re-run its own workflow run instead`];
-    return [];
+    if (git('tag', '--list', tag) === '' || git('rev-parse', `${tag}^{commit}`) === git('rev-parse', 'HEAD')) return [];
+    return [`${tag} exists already, on another commit`];
   }
   if (ref !== `refs/tags/${tag}`) return [`CHANGELOG.md is at ${tag}, but the workflow runs for ${ref}`];
   try {

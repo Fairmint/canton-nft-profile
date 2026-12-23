@@ -1,8 +1,9 @@
 name: Release
 
-# Publishes a version: push its tag (`v0.1.0`), publish a GitHub release with that tag, or start this workflow on `main`,
-# which creates the tag. The version is the newest one in CHANGELOG.md. CI builds and tests the DARs, and the release gets
-# those files and the text of `release-notes/`. A pull request that changes the release files runs all but the last job.
+# Publishes a version: push its tag (`v0.1.0`), publish a GitHub release that creates it, or start this workflow on
+# `main`, which creates it too. The version is the newest one in CHANGELOG.md. CI builds and tests the DARs, and the
+# release gets those files and the text of `release-notes/`. A pull request that changes the release files runs all but
+# the last job.
 on:
   push:
     tags: ['v*']
@@ -82,9 +83,10 @@ jobs:
           TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           if id=$(gh api "repos/$GH_REPO/releases/tags/$TAG" --jq .id); then
-            digests=$(gh api "repos/$GH_REPO/releases/$id" --jq '.assets[].digest')
+            attached=$(gh api "repos/$GH_REPO/releases/$id" --jq '.assets[] | "\(.digest) \(.name)"')
             for dar in release/dars/*.dar; do
-              if grep -qxF "sha256:$(sha256sum "$dar" | cut -d ' ' -f 1)" <<< "$digests"; then continue; fi
+              asset="sha256:$(sha256sum "$dar" | cut -d ' ' -f 1) $(basename "$dar")"
+              if grep -qxF "$asset" <<< "$attached"; then continue; fi
               gh api "https://uploads.github.com/repos/$GH_REPO/releases/$id/assets?name=$(basename "$dar")" \
                 --header 'Content-Type: application/octet-stream' --input "$dar" --silent
             done

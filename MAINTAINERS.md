@@ -43,10 +43,11 @@ Apply these when the repository is created, and check them after any change to i
    ([`release.yml`](.github/workflows/release.yml)) on `main`. It creates the tag. If the tag
    ruleset does not let it, push the tag to that commit instead.
 
-Pushing the tag, or publishing a GitHub release with that tag, does the same. The version is the
-newest one in `CHANGELOG.md`, and its tag has a `v` in front (`v0.1.0`). The workflow runs all of
-CI, compares the DARs it built with `released-packages.json`, and attaches them. Never attach a DAR
-by hand. A pull request that changes the release files runs everything but the publishing.
+Pushing the tag, or publishing a GitHub release that creates it, does the same. If a run fails
+halfway, re-run it: it adds what is missing. The version is the newest one in `CHANGELOG.md`, and
+its tag has a `v` in front (`v0.1.0`). The workflow runs all of CI, compares the DARs it built with
+`released-packages.json`, and attaches them. Never attach a DAR by hand. A pull request that changes
+the release files runs everything but the publishing.
 
 ## Publish the TypeScript reader
 

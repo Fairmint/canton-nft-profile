@@ -17,6 +17,9 @@ import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
+/** The packages whose version is the release's (`CHANGELOG.md`). The others have a number of their own. */
+const VERSIONED = ['NftProfileUtils-v01', 'NftProfileReference-v01'];
+
 const git = (...args) => execFileSync('git', args, { encoding: 'utf8' }).trim();
 
 /** Why the commit this workflow run is for cannot be released as `tag`. A pull request releases nothing. */
@@ -59,6 +62,9 @@ function main([builtDir, outDir]) {
       const bytes = readFileSync(entry.source);
       if (createHash('sha256').update(bytes).digest('hex') !== entry.darSha256) {
         problems.push(`${entry.file} is not the DAR in released-packages.json`);
+      }
+      if (VERSIONED.includes(name) && entry.version !== version) {
+        problems.push(`${entry.file} is not of version ${version}, the newest in CHANGELOG.md`);
       }
       if (!entry.released) problems.push(`${entry.file} is not marked as released in released-packages.json`);
       dars.push({ ...entry, bytes });

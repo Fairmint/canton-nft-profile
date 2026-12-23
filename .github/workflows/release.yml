@@ -18,8 +18,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.event.pull_request.number || 'publish' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: release-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   ci:
@@ -65,6 +65,10 @@ jobs:
     if: github.event_name != 'pull_request'
     needs: prepare
     runs-on: ubuntu-latest
+    # One at a time, and none is dropped.
+    concurrency:
+      group: release-publish
+      queue: max
     permissions:
       contents: write
     steps:

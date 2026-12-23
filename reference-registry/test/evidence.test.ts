@@ -52,7 +52,7 @@ import {
   verifyReviewerPack,
 } from '../src/evidence/verify.ts';
 import { Registry } from '../src/registry.ts';
-import { ADMIN, ALICE, BOB, OPERATOR, PACKAGE_ID, basic, instrumentIdText } from './fixtures.ts';
+import { ADMIN, ALICE, BOB, OPERATOR, PACKAGE_ID, basic, instrumentIdText, preapproval } from './fixtures.ts';
 import { OTHER_SYNCHRONIZER_ID, SYNCHRONIZER_ID, SimulatedLedger } from './simulated-ledger.ts';
 
 const VERIFIER = 'verifier::fixture';
@@ -333,6 +333,23 @@ describe('runEvidence against a simulated ledger', () => {
     assert.equal(second.steps[0]?.updateId, undefined);
     assert.ok(!second.steps.some((step) => step.name.startsWith('declare-collection')));
     assert.equal(second.reviewerPack.items.length, 2);
+  });
+
+  it('shows the offer and its acceptance when holder B has pre-approved the registry', async () => {
+    const { ledger, options } = setup();
+    ledger.contracts.push(preapproval('p-b', PARTIES.holderB));
+    const kinds: unknown[] = [];
+    const registry: typeof options.registry = async (request) => {
+      const reply = await options.registry(request);
+      if (request.path.endsWith('/transfer-factory') && reply.status === 200) {
+        kinds.push((reply.body as { transferKind: string }).transferKind);
+      }
+      return reply;
+    };
+    const report = await runEvidence({ ...options, registry });
+    assert.deepEqual(kinds, ['direct']);
+    const steps = report.steps.map((step) => step.name);
+    assert.ok(steps.includes('transfer-offer:transferable') && steps.includes('accept-transfer:transferable'));
   });
 
   it('declares and mints a collection whose id is __proto__', async () => {

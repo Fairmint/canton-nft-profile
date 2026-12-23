@@ -194,16 +194,17 @@ export class JsonApiLedger implements LedgerReader {
   private async request(method: 'GET' | 'POST', path: string, body?: unknown, signal?: AbortSignal): Promise<unknown> {
     const headers: Record<string, string> = { accept: 'application/json' };
     if (body !== undefined) headers['content-type'] = 'application/json';
+    const deadline = AbortSignal.any([AbortSignal.timeout(this.timeoutMs), ...(signal === undefined ? [] : [signal])]);
     let response: Response;
     let text: string;
     try {
-      const token = typeof this.token === 'function' ? await this.token() : this.token;
+      const token = typeof this.token === 'function' ? await before(deadline, this.token()) : this.token;
       if (token !== undefined && token !== '') headers.authorization = `Bearer ${token}`;
       response = await this.fetchFn(`${this.url}${path}`, {
         method,
         headers,
         ...(body !== undefined && { body: JSON.stringify(body) }),
-        signal: AbortSignal.any([AbortSignal.timeout(this.timeoutMs), ...(signal === undefined ? [] : [signal])]),
+        signal: deadline,
       });
       text = await response.text();
     } catch (error) {
@@ -218,6 +219,21 @@ export class JsonApiLedger implements LedgerReader {
     } catch {
       throw new LedgerError(`${method} ${path}: the response is not JSON`);
     }
+  }
+}
+
+/** The promise's value, or the signal's reason if it aborts first: a token function takes no signal of its own. */
+async function before<T>(signal: AbortSignal, promise: Promise<T>): Promise<T> {
+  let abort = () => {};
+  const aborted = new Promise<never>((_, reject) => {
+    abort = () => reject(signal.reason);
+    if (signal.aborted) abort();
+    else signal.addEventListener('abort', abort, { once: true });
+  });
+  try {
+    return await Promise.race([promise, aborted]);
+  } finally {
+    signal.removeEventListener('abort', abort);
   }
 }
 

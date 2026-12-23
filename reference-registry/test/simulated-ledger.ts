@@ -8,6 +8,7 @@ import {
   NFT_INTERFACE_PACKAGE_ID,
   NFT_INTERFACE_PACKAGE_NAME,
   REFERENCE_PACKAGE_NAME,
+  PREAPPROVAL_CONTEXT_KEY,
   RULES_CONTEXT_KEY,
   SOULBOUND_TRANSFER_REFUSAL,
   TRANSFER_INSTRUCTION_V2_PACKAGE_ID,
@@ -17,6 +18,7 @@ import {
   type Account,
   type NftHolding,
   type NftItem,
+  type NftPreapproval,
   type NftRules,
   type NftTransferInstruction,
   type ReferenceTemplate,
@@ -34,7 +36,7 @@ export const SYNCHRONIZER_ID = 'sync::fixture';
 /** Another synchronizer, which a test can connect the participant to (`connectedSynchronizers`). */
 export const OTHER_SYNCHRONIZER_ID = 'other::fixture';
 
-type Payload = NftRules | NftHolding | NftTransferInstruction;
+type Payload = NftRules | NftHolding | NftTransferInstruction | NftPreapproval;
 type Command = {
   CreateCommand?: { templateId: string; createArguments: NftRules };
   ExerciseCommand?: { templateId: string; contractId: string; choice: string; choiceArgument: Record<string, unknown> };
@@ -165,6 +167,7 @@ export class SimulatedLedger implements LedgerReader {
 
   private stakeholders(c: ActiveContract<Payload>): string[] {
     const p = c.payload;
+    if ('coversTransfers' in p) return [p.admin, ...accountParties(p.admin, p.account)];
     const parties = [p.admin, ...p.operators];
     if ('holding' in p) parties.push(p.holding.account.owner ?? p.admin);
     if ('transfer' in p) parties.push(p.transfer.sender.owner ?? p.admin, p.transfer.receiver.owner ?? p.admin);
@@ -177,6 +180,7 @@ export class SimulatedLedger implements LedgerReader {
    */
   signatoriesOf(c: ActiveContract<Payload>): string[] {
     const p = c.payload;
+    if ('coversTransfers' in p) return accountParties(p.admin, p.account);
     const parties = [p.admin, ...p.operators];
     if ('holding' in p && p.nft.revocable !== true) parties.push(...accountParties(p.admin, p.holding.account));
     if ('transfer' in p) parties.push(...accountParties(p.admin, p.transfer.sender));
@@ -345,6 +349,8 @@ export class SimulatedLedger implements LedgerReader {
           if (exercise.templateId !== TRANSFER_FACTORY_V2) throw new Refused('not the V2 interface');
           const rules = this.find<NftRules>(exercise.contractId, 'NftRules');
           const transfer = arg.transfer as Transfer;
+          const { context } = arg.extraArgs as { context: { values: Record<string, unknown> } };
+          if (PREAPPROVAL_CONTEXT_KEY in context.values) throw new Refused('direct transfers are not simulated');
           const inputCid = transfer.inputHoldingCids[0] as string;
           const input = this.find<NftHolding>(inputCid, 'NftHolding');
           if (!actAs.includes(input.payload.holding.account.owner as string))

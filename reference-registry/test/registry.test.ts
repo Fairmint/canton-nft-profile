@@ -3,7 +3,13 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { RULES_CONTEXT_KEY, type Account, type NftAllocation, type NftPreapproval } from '../src/daml.ts';
+import {
+  NO_OWNER_V1_PREFIX,
+  RULES_CONTEXT_KEY,
+  type Account,
+  type NftAllocation,
+  type NftPreapproval,
+} from '../src/daml.ts';
 import { LedgerError, type ActiveContract, type ActiveContractsOptions } from '../src/ledger.ts';
 import {
   INSTRUMENT_NOT_FOUND,
@@ -335,6 +341,37 @@ describe('transfer factory', () => {
           disclosedContracts: [rules('rules-1'), preapproval('p-1', BOB)].map((contract) => disclose(contract, true)),
         });
       }
+    });
+
+    it('reads the accounts of a V1 transfer from its metadata, as the ledger does', async () => {
+      const { choiceArguments } = v2TransferRequest('h-1', basic(BOB), [ALICE]);
+      const v1 = (receiver: string, values: Record<string, unknown>) => ({
+        choiceArguments: {
+          ...choiceArguments,
+          expectedAdmin: ADMIN,
+          transfer: { ...choiceArguments.transfer, sender: ALICE, receiver, meta: { values } },
+        },
+      });
+      const savings: Account = { owner: BOB, provider: OPERATOR, id: 'savings' };
+      const inSavings = { 'cip-112/receiver.provider': OPERATOR, 'cip-112/receiver.id': 'savings' };
+      const r = withPreapprovals(preapproval('p-basic', BOB), preapproval('p-savings', BOB, { account: savings }));
+      const named = async (values: Record<string, unknown>) =>
+        (await r.transferFactory('v1', v1(BOB, values), true)).choiceContext.choiceContextData.values[
+          'nft-profile-reference/preapproval'
+        ]?.value;
+      assert.equal(await named({}), 'p-basic');
+      assert.equal(await named(inSavings), 'p-savings');
+      assert.equal(await named({ 'cip-112/receiver.id': 'savings' }), undefined);
+      // `partyFromText` reads a text that is no party as none.
+      assert.equal(await named({ 'cip-112/receiver.provider': 'no/party' }), 'p-basic');
+      await rejects(r.transferFactory('v1', v1(BOB, { 'cip-112/receiver.id': 7 }), true), 400);
+      // The item is in the sender's basic account.
+      await rejects(r.transferFactory('v1', v1(BOB, { 'cip-112/sender.id': 'savings' }), true), 400);
+      const noOwner = `${NO_OWNER_V1_PREFIX}fixture`;
+      const burn = await r.transferFactory('v1', v1(noOwner, { 'cip-112/receiver.id': 'cip-112/burn' }), true);
+      assert.equal(burn.transferKind, 'direct');
+      assert.deepEqual(burn.choiceContext.choiceContextData, { values: {} });
+      await rejects(r.transferFactory('v1', v1(noOwner, {}), true), 400);
     });
 
     it('answers with an offer when the pre-approval does not cover the transfer', async () => {

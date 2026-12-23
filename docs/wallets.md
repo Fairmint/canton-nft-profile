@@ -359,9 +359,17 @@ Submit it as the account's owner, and its provider if it has one.
 
 **Check the package.** Use this template only for a registry whose items come from
 `NftProfileReference-v01`; for any other registry it has no effect. The user's participant needs
-version 0.1.0 or later. Require that the package id in the prepared transaction, or in the created
-event, is one of those in the [README](../README.md#packages-and-package-ids). If a registry has its
-own pre-approval template, review its code first: it runs with the user's authority.
+version 0.1.0 or later. Check the package before the user signs. Once the pre-approval is created it
+is too late: the registry can already use it. `#NftProfileReference-v01` alone lets the participant
+choose the version, so:
+
+- put the package id from the [README](../README.md#packages-and-package-ids) in the submission's
+  `packageIdSelectionPreference`, which also applies to `prepare`
+- if the user signs outside the participant, require that the prepared transaction creates the
+  pre-approval from that package id.
+
+If a registry has its own pre-approval template, review its code first: it runs with the user's
+authority.
 
 List the user's pre-approvals with a filter on this template, so that the user can end one. To end
 it, exercise `NftPreapproval_Cancel` with `party` set to the user. Neither step needs the registry's

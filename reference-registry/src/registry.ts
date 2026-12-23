@@ -3,6 +3,7 @@
 import {
   BURN_ACCOUNT_ID,
   NFT_NAME_KEY,
+  NO_OWNER_V1_PREFIX,
   PREAPPROVAL_CONTEXT_KEY,
   REFERENCE_NAMES,
   RULES_CONTEXT_KEY,
@@ -862,10 +863,29 @@ function stringList(value: Record<string, unknown>, field: string, path: string)
   return result;
 }
 
-/** A V2 transfer names accounts; a V1 transfer names parties, which are basic accounts. */
+/** What Daml's `partyFromText` accepts. */
+const PARTY = /^[A-Za-z0-9:\-_ ]{1,255}$/;
+
+/**
+ * A V2 transfer names accounts. A V1 transfer names the owners, and the rest of an account in its metadata, which the
+ * ledger reads as `accountFromMeta` of `splice-token-standard-utils` does; so does this.
+ */
 function accountOf(version: 'v1' | 'v2', transfer: Record<string, unknown>, field: 'sender' | 'receiver'): Account {
   const path = 'choiceArguments.transfer';
-  if (version === 'v1') return { owner: stringField(transfer, field, path), provider: null, id: '' };
+  if (version === 'v1') {
+    const owner = stringField(transfer, field, path);
+    const meta = objectField(objectField(transfer, 'meta', path), 'values', `${path}.meta`);
+    const provider = meta[`cip-112/${field}.provider`];
+    const id = meta[`cip-112/${field}.id`] ?? '';
+    if ((provider !== undefined && typeof provider !== 'string') || typeof id !== 'string') {
+      throw new RegistryError(400, `${path}.meta.values: must be a map of strings`);
+    }
+    return {
+      owner: owner.startsWith(NO_OWNER_V1_PREFIX) ? null : owner,
+      provider: provider !== undefined && PARTY.test(provider) ? provider : null,
+      id,
+    };
+  }
   const account = objectField(transfer, field, path);
   // The JSON encoding of an absent Optional is null or no field.
   const owner = account.owner ?? null;

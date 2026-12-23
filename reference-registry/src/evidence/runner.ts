@@ -40,6 +40,7 @@
 import {
   NFT_ID_NAMESPACE,
   NFT_NAME_KEY,
+  PREAPPROVAL_CONTEXT_KEY,
   REFERENCE_PACKAGE_MIN_VERSION,
   REFERENCE_PACKAGE_NAME,
   SOULBOUND_TRANSFER_REFUSAL,
@@ -253,6 +254,24 @@ interface TransferFactoryReply {
   factoryId: string;
   transferKind: string;
   choiceContext: RegistryChoiceContext;
+}
+
+/**
+ * The same factory without the receiver's pre-approval, which makes the transfer an offer: the run shows the offer and
+ * its acceptance, also when holder B has pre-approved the registry.
+ */
+function withoutPreapproval(factory: TransferFactoryReply): TransferFactoryReply {
+  const { choiceContextData, disclosedContracts } = factory.choiceContext;
+  const { [PREAPPROVAL_CONTEXT_KEY]: preapproval, ...values } = choiceContextData.values;
+  if (preapproval === undefined) return factory;
+  return {
+    ...factory,
+    transferKind: 'offer',
+    choiceContext: {
+      choiceContextData: { ...choiceContextData, values },
+      disclosedContracts: disclosedContracts.filter((contract) => contract.contractId !== preapproval.value),
+    },
+  };
 }
 
 function account(party: Party) {
@@ -807,13 +826,14 @@ export async function runEvidence(options: EvidenceOptions): Promise<EvidenceRep
 
   // 4. Holder A transfers the transferable item to holder B, who accepts.
   const transfer = walletA.transferOf(mintedTransferable.contractId, transferableId, holderB, now());
-  const factoryReply = await eventually(async () => {
+  const factoryAnswer = await eventually(async () => {
     const reply = await walletA.requestTransferFactory(transfer);
     if (reply.status !== 200) {
       throw new EvidenceError(`registry transfer factory: HTTP ${reply.status} ${registryErrorOf(reply.body)}`);
     }
     return reply.body as TransferFactoryReply;
   }, visibility);
+  const factoryReply = withoutPreapproval(factoryAnswer);
   if (factoryReply.transferKind !== 'offer') {
     throw new EvidenceError(`registry transfer factory: transferKind ${factoryReply.transferKind}, expected offer`);
   }

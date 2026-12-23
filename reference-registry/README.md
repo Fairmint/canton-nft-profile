@@ -226,6 +226,10 @@ registry accepts burns), for a V2 transfer whose actors include every party of t
 account, and for a transfer that the receiver has pre-approved. Otherwise it is `offer`. A burn is a
 transfer to the token standard's burn account (no owner, no provider, id `cip-112/burn`).
 
+A V1 transfer names only the owners. The ledger reads the rest of an account that is not basic from
+the transfer's metadata (`cip-112/receiver.provider` and `cip-112/receiver.id`, the same for
+`sender`), and so does the server.
+
 **Pre-approvals.** For any other transfer, V1 or V2, the server reads the active `NftPreapproval`
 contracts that name the registry. It uses one for exactly the receiving account that covers
 transfers, the item's collection and its operators, and that is valid for at least another minute.
@@ -311,8 +315,11 @@ is public.
 unless the transfer is a burn or the receiver acts. Any party on the network can create one, so
 their number is not in your hands. The server stops this read after 5 seconds. When it cannot read
 them all, it logs that and answers with an `offer`, which the receiver can accept as usual. This
-also happens when they exceed the limit of a participant without paging, or when the participant
-knows only a version of the package before 0.1.0.
+also happens when they exceed the limit of a participant without paging (then raise the limit, as
+above), or when the participant knows only a version of the package before 0.1.0. The Ledger API
+cannot filter contracts by receiver. So if direct delivery must work whatever others create, keep
+your own index of pre-approvals by receiving account, and pass a `LedgerReader` that reads them from
+it.
 
 **Your own index.** A registry with thousands of items passes its own index as
 `RegistryOptions.instruments`, an `InstrumentSource` with two methods:

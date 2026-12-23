@@ -5,14 +5,14 @@
 Apply these when the repository is created, and check them after any change to its settings:
 
 - [ ] Private vulnerability reporting is enabled. [`SECURITY.md`](SECURITY.md) depends on it.
-- [ ] Workflow permissions: read repository contents only. Workflows cannot create or approve pull
-      requests.
+- [ ] Default workflow permissions: read repository contents only. Workflows cannot create or
+      approve pull requests. Only the last job of the release workflow asks for more, to publish.
 - [ ] Fork pull requests: require approval before their workflows run, for every outside
       contributor.
 - [ ] `main` is protected: changes arrive by pull request with at least one approving review, and no
       force pushes or deletions.
 - [ ] Tag creation is restricted to maintainers (a tag ruleset), so that release tags cannot be
-      forged.
+      forged. The release workflow then cannot create a tag either: a maintainer pushes it.
 - [ ] No organization secrets or variables are shared with the repository, and no organization-wide
       GitHub App installation reaches it. CI needs no secret.
 - [ ] The environment `npm` exists, with required reviewers, and only the branch `main` can deploy
@@ -38,8 +38,16 @@ Apply these when the repository is created, and check them after any change to i
 3. Complete the version's section in [`CHANGELOG.md`](CHANGELOG.md).
 4. Check that [`TRUST-BOUNDARY.md`](TRUST-BOUNDARY.md) names the new version and still describes the
    code: signatories, controllers, and what the server refuses.
-5. Attach to the release the DARs built from this repository, so that anyone can rebuild them and
-   get the same SHA-256.
+5. Write the release's text in `release-notes/<version>.md`. The workflow adds the table of DARs.
+6. When all of that is in `main`, start the workflow **Release**
+   ([`release.yml`](.github/workflows/release.yml)) on `main`. It creates the tag. If the tag
+   ruleset does not let it, push the tag to that commit instead.
+
+Pushing the tag, or publishing a GitHub release that creates it, does the same. If a run fails
+halfway, re-run it: it adds what is missing. The version is the newest one in `CHANGELOG.md`, and
+its tag has a `v` in front (`v0.1.0`). The workflow runs all of CI, compares the DARs it built with
+`released-packages.json`, and attaches them. Never attach a DAR by hand. A pull request that changes
+the release files runs everything but the publishing.
 
 ## Publish the TypeScript reader
 

@@ -2,7 +2,10 @@ name: CI
 
 on:
   push:
+    # Not tags: release.yml calls this workflow for those.
+    branches: ['**']
   pull_request:
+  workflow_call:
   workflow_dispatch:
 
 # The workflow token can read the repository and nothing else. No job needs a secret.

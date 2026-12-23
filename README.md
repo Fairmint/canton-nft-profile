@@ -129,8 +129,10 @@ two apart on a participant.
 | `NftProfileReference-v01` | 0.1.0 | `c1aa59a6edb5ddb305016d91d938fc8f2d8890caf603c7397c49e39b38240f47` | `1ec601b233cf7bb2359b01e93b478481be57c81f9a0c0547a7cc7a7d857939f1` | 3.4.10 |
 | `NftProfileConformance-v01` | 0.1.0 | `4339e7d068c026eb845ab232962417435ad8713339421aaa244c9abdca7ef84c` | `0d73e3d0f8a19f2555bb8603ead660a3aa09588e9a08978b34ff07d28080799b` | 3.4.10 |
 
-To upload the reference to a participant, take the DARs from `generated/build/*/.daml/dist/` and
-compare them with this table: `npm run check:package-ids`. The same table is in
+To upload the reference to a participant, take the DARs from a
+[release](https://github.com/Fairmint/canton-nft-profile/releases) and compare `sha256sum *.dar`
+with this table. Or build them: they are then in `generated/build/*/.daml/dist/`, and
+`npm run check:package-ids` compares them. The same table is in
 [`released-packages.json`](released-packages.json), and [CHANGELOG.md](CHANGELOG.md) says what
 changed.
 

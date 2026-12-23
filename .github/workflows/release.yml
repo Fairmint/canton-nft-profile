@@ -18,6 +18,7 @@ permissions:
 
 concurrency:
   group: release-${{ github.event.pull_request.number || 'publish' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   ci:
@@ -72,8 +73,8 @@ jobs:
           name: release
           path: release
 
-      # A release that was published by hand gets the files and the text. One that has the files already is left alone:
-      # the first upload fails. Drafts are never read or changed.
+      # A release that was published by hand gets the files it lacks, and the text. If it has another file of the same
+      # name, the upload fails. Drafts are never read or changed.
       - name: Publish the release
         env:
           GH_REPO: ${{ github.repository }}
@@ -81,7 +82,9 @@ jobs:
           TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           if id=$(gh api "repos/$GH_REPO/releases/tags/$TAG" --jq .id); then
+            digests=$(gh api "repos/$GH_REPO/releases/$id" --jq '.assets[].digest')
             for dar in release/dars/*.dar; do
+              if grep -qxF "sha256:$(sha256sum "$dar" | cut -d ' ' -f 1)" <<< "$digests"; then continue; fi
               gh api "https://uploads.github.com/repos/$GH_REPO/releases/$id/assets?name=$(basename "$dar")" \
                 --header 'Content-Type: application/octet-stream' --input "$dar" --silent
             done

@@ -287,6 +287,14 @@ receiver's authority, and it need not keep the limits above. The receiver signs 
   the DAR of an unrelated app can bring in a later version of this one.
 - **Pinning the package id when the pre-approval is created does not limit this.** It selects the
   version of that one submission only.
+- **Operators do not prevent this.** The operators that a pre-approval names limit the items that
+  this version delivers. A choice that a later version adds may need the registry alone, and then
+  runs without them, whether or not their participants vet that version.
+
+The same holds for an item. A later version can add a choice with which the registry alone ends an
+item that is not revocable. The ledger refuses it until the participants of all the item's
+signatories vet that version: those of the account's parties, and those of the operators if it has
+any.
 
 Whoever runs the receiver's participant should review each version before vetting it, as
 [Canton's documentation](https://docs.canton.network/global-synchronizer/production-operations/validator-security.md#vetting-a-package-trusts-its-future-versions)

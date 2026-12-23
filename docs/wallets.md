@@ -386,10 +386,12 @@ this step:
 
 - **Name the operators.** Set `operators` to the ones the user trusts, from a source other than the
   registry's server. With `null`, the registry alone can deliver an item that no operator signed,
-  even a copy of an id that it has already issued.
+  even a copy of an id that it has already issued. An empty list is not a limit to trusted
+  operators: it covers only items that no operator signed.
 - **Say what the user agrees to:** any item of the named collections, soulbound and revocable ones
   too. With `collectionIds` set to `null`, that is every collection, also later ones. Say whether it
-  covers transfers from other holders (`coversTransfers`), and when it ends (`expiresAt`).
+  covers transfers from other holders (`coversTransfers`), and when it ends (`expiresAt`). Nothing
+  limits how many items arrive, and the user may be unable to remove a soulbound one.
 - **Show the open offers first.** The registry can also use it to accept an offer that is already
   open, and an open transfer if it covers transfers. Let the user reject the unwanted ones before.
 - **Say who sees it:** the registry. When it is used, also the registry's operators and the sender.

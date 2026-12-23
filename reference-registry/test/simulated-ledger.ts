@@ -73,7 +73,7 @@ export class SimulatedLedger implements LedgerReader {
   soulboundTransferRefusal: string | undefined;
   /** What `/v2/interactive-submission/preferred-packages` answers for each package name. */
   vetted: PackageReference[] = [
-    { packageId: PACKAGE_ID, packageName: REFERENCE_PACKAGE_NAME, packageVersion: '0.0.2' },
+    { packageId: PACKAGE_ID, packageName: REFERENCE_PACKAGE_NAME, packageVersion: '0.1.0' },
     { packageId: NFT_INTERFACE_PACKAGE_ID, packageName: NFT_INTERFACE_PACKAGE_NAME, packageVersion: '0.0.1' },
     {
       packageId: TRANSFER_INSTRUCTION_V2_PACKAGE_ID,

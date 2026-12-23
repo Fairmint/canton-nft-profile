@@ -924,7 +924,7 @@ describe('runEvidence: the package it runs', () => {
     const { ledger, options } = setup();
     const report = await runEvidence(options);
     assert.deepEqual(report.packages, [
-      { packageId: PACKAGE_ID, packageName: REFERENCE_PACKAGE_NAME, packageVersion: '0.0.2' },
+      { packageId: PACKAGE_ID, packageName: REFERENCE_PACKAGE_NAME, packageVersion: '0.1.0' },
       {
         packageId: TRANSFER_INSTRUCTION_V2_PACKAGE_ID,
         packageName: TRANSFER_INSTRUCTION_V2_PACKAGE_NAME,
@@ -1083,7 +1083,7 @@ describe('planEvidence', () => {
       format: EVIDENCE_PLAN_FORMAT,
       generatedAt: '2026-12-17T00:00:00.000Z',
       packages: [
-        { packageId: PACKAGE_ID, packageName: REFERENCE_PACKAGE_NAME, packageVersion: '0.0.2' },
+        { packageId: PACKAGE_ID, packageName: REFERENCE_PACKAGE_NAME, packageVersion: '0.1.0' },
         {
           packageId: TRANSFER_INSTRUCTION_V2_PACKAGE_ID,
           packageName: TRANSFER_INSTRUCTION_V2_PACKAGE_NAME,
@@ -1212,7 +1212,7 @@ describe('verifyReviewerPack: the packages it runs', () => {
       assert.deepEqual(preference, [PACKAGE_ID, NFT_INTERFACE_PACKAGE_ID]);
     }
     assert.ok(verification.items.every((item) => item.templatePackageId === PACKAGE_ID));
-    assert.match(formatVerificationReport(verification), /^Package: NftProfileReference-v01 v0\.0\.2 /m);
+    assert.match(formatVerificationReport(verification), /^Package: NftProfileReference-v01 v0\.1\.0 /m);
   });
 
   it("asks on the items' synchronizer, pins every Nft_PublicFetch to it, and reports it", async () => {
@@ -1443,7 +1443,7 @@ describe('verifyReviewerPack: the packages it runs', () => {
     const { ledger, options } = setup();
     const report = await runEvidence(options);
     ledger.vetted = ledger.vetted.map((reference) =>
-      reference.packageName === REFERENCE_PACKAGE_NAME ? { ...reference, packageVersion: '0.0.1' } : reference
+      reference.packageName === REFERENCE_PACKAGE_NAME ? { ...reference, packageVersion: '0.0.2' } : reference
     );
     await assert.rejects(
       verifyReviewerPack(report.reviewerPack, {
@@ -1478,7 +1478,7 @@ describe('runEvidence pinned to a plan', () => {
     const plan = await planEvidence(options);
     ledger.vetted = ledger.vetted.map((reference) =>
       reference.packageName === REFERENCE_PACKAGE_NAME
-        ? { ...reference, packageId: NEW_PACKAGE_ID, packageVersion: '0.0.3' }
+        ? { ...reference, packageId: NEW_PACKAGE_ID, packageVersion: '0.1.1' }
         : reference
     );
     await assert.rejects(
@@ -1486,7 +1486,7 @@ describe('runEvidence pinned to a plan', () => {
       (error) => {
         assert.ok(error instanceof PackageResolutionError);
         assert.deepEqual(error.problems, [
-          `${REFERENCE_PACKAGE_NAME}: the participant would now run v0.0.3 (${NEW_PACKAGE_ID}), not v0.0.2 ` +
+          `${REFERENCE_PACKAGE_NAME}: the participant would now run v0.1.1 (${NEW_PACKAGE_ID}), not v0.1.0 ` +
             `(${PACKAGE_ID}), the package the run is pinned to`,
         ]);
         return true;
@@ -1534,8 +1534,8 @@ describe('runEvidence pinned to a plan', () => {
       (error) => {
         assert.ok(error instanceof PackageResolutionError);
         assert.deepEqual(error.problems, [
-          `${REFERENCE_PACKAGE_NAME}: the participant would now run v0.0.2 (${NEW_PACKAGE_ID}), ` +
-            `not v0.0.2 (${PACKAGE_ID}), the package the run is pinned to`,
+          `${REFERENCE_PACKAGE_NAME}: the participant would now run v0.1.0 (${NEW_PACKAGE_ID}), ` +
+            `not v0.1.0 (${PACKAGE_ID}), the package the run is pinned to`,
         ]);
         return true;
       }
@@ -1688,10 +1688,10 @@ describe('preferred-packages answers', () => {
   it('throws a malformed answer as it is, not as a plan problem', async () => {
     for (const [references, message] of [
       [{ packageId: PACKAGE_ID }, /no packageReferences/],
-      [[{ packageName: REFERENCE_PACKAGE_NAME, packageVersion: '0.0.2' }], /a package reference is incomplete/],
+      [[{ packageName: REFERENCE_PACKAGE_NAME, packageVersion: '0.1.0' }], /a package reference is incomplete/],
       [[null], /a package reference is incomplete/],
       [
-        [{ packageId: '', packageName: REFERENCE_PACKAGE_NAME, packageVersion: '0.0.2' }],
+        [{ packageId: '', packageName: REFERENCE_PACKAGE_NAME, packageVersion: '0.1.0' }],
         /a package reference is incomplete/,
       ],
     ] as const) {

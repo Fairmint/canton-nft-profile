@@ -12,10 +12,10 @@
 export const REFERENCE_PACKAGE_NAME = 'NftProfileReference-v01';
 
 /**
- * The oldest version of `REFERENCE_PACKAGE_NAME` this code works with: 0.0.2 is the first whose instrument ids and
- * metadata keys use `PROFILE_NAMESPACE` (`cip-133/`). Raise it when this file starts depending on a newer version.
+ * The oldest version of `REFERENCE_PACKAGE_NAME` this code works with: 0.1.0 is the first with `NftPreapproval` and the
+ * `preapprovalCid` of `NftRules_OfferMint`. Raise it when this file starts depending on a newer version.
  */
-export const REFERENCE_PACKAGE_MIN_VERSION = '0.0.2';
+export const REFERENCE_PACKAGE_MIN_VERSION = '0.1.0';
 
 /** The package of the profile's `Nft` interface (`Nft_PublicFetch`), which a verifier exercises. */
 export const NFT_INTERFACE_PACKAGE_NAME = 'fairmint-placeholder-splice-api-token-non-fungible-v1';

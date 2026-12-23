@@ -463,8 +463,8 @@ The evidence run (`runEvidence` in `src/evidence/runner.ts`):
    transfer-instruction interface package (`splice-api-token-transfer-instruction-v2`) it would run
    for the four parties (`/v2/interactive-submission/preferred-packages`), on the rules'
    synchronizer when they exist, since every exercise of the run acts on them. It refuses a
-   reference version older than `REFERENCE_PACKAGE_MIN_VERSION` (`src/daml.ts`; 0.0.2, the first
-   version under `cip-133/`), and an interface package other than exactly the build
+   reference version older than `REFERENCE_PACKAGE_MIN_VERSION` (`src/daml.ts`; 0.1.0, the first
+   version with pre-approvals), and an interface package other than exactly the build
    `TRANSFER_INSTRUCTION_V2_PACKAGE_ID` of `TRANSFER_INSTRUCTION_V2_VERSION`, the one the reference
    package data-depends on: an interface is identified by its package id and cannot be upgraded, so
    the wallets' `TransferInstruction_Accept` and `TransferFactory_Transfer` through another one

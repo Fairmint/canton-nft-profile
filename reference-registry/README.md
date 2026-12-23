@@ -228,7 +228,8 @@ transfer to the token standard's burn account (no owner, no provider, id `cip-11
 
 A V1 transfer names only the owners. The ledger reads the rest of an account that is not basic from
 the transfer's metadata (`cip-112/receiver.provider` and `cip-112/receiver.id`, the same for
-`sender`), and so does the server.
+`sender`), and so does the server. Its only actor is the sender, so a V1 transfer to another account
+of the same owner, without another provider, is `direct`.
 
 **Pre-approvals.** For any other transfer, V1 or V2, the server reads the active `NftPreapproval`
 contracts that name the registry. It uses one for exactly the receiving account that covers
@@ -493,10 +494,12 @@ The evidence run (`runEvidence` in `src/evidence/runner.ts`):
 In steps 3 to 5 each holder is a wallet that knows only the registry URL and its own Ledger API
 connection. It finds its instructions and holdings through the V2 `TransferInstruction` and
 `Holding` interfaces, and exercises `TransferInstruction_Accept` and `TransferFactory_Transfer` with
-exactly the choice context and disclosed contracts the registry returned. Its code names no
-reference template, but its submissions are pinned like the rest of the run, to the reference and
-interface package ids and the run's synchronizer, so the evidence does not show which packages a
-wallet's participant would pick on its own.
+exactly the choice context and disclosed contracts the registry returned, with one exception: if
+holder B has pre-approved the registry, holder A leaves the pre-approval out in step 4, so that the
+run still shows an offer and its acceptance. Its code names no reference template, but its
+submissions are pinned like the rest of the run, to the reference and interface package ids and the
+run's synchronizer, so the evidence does not show which packages a wallet's participant would pick
+on its own.
 
 `planEvidence` does step 0 and reads what step 1 would do, without writing: the packages and the
 synchronizer a run would be pinned to (`packages`: the reference package, then the interface

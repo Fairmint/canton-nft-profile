@@ -52,9 +52,10 @@ A recipe is code that you write and review. This repository has no example of on
    new module name in the imports under `Test/` and `examples/`. If you rename the directory, change
    `multi-package.yaml` too.
 2. **Rename the keys** that start with `nft-profile-reference/` (`rulesContextKey`,
-   `settlementBatchContextKey`, `instructionModeKey`, `instructionRevocableKey`). They belong to the
-   reference. `grep -rn 'nft-profile-reference/' Test reference-registry` finds the tests and the
-   server code that spell them out.
+   `preapprovalContextKey`, `settlementBatchContextKey`, `instructionModeKey`,
+   `instructionRevocableKey`). They belong to the reference.
+   `grep -rn 'nft-profile-reference/' Test reference-registry` finds the tests and the server code
+   that spell them out.
 3. **Keep the interface package and `NftProfileUtils` as DAR dependencies.** Do not copy the `Nft`
    interface into your package: it would get another package id, and wallets would not find your
    items.
@@ -64,7 +65,8 @@ A recipe is code that you write and review. This repository has no example of on
    `Test/daml/NftConformance/TestReference.daml` is a complete adapter. With the new import it
    drives your package.
 6. **Run the server.** Set `REGISTRY_PACKAGE_NAME` and `REGISTRY_MODULE_NAME`, and change
-   `RULES_CONTEXT_KEY` in `reference-registry/src/daml.ts` to your new `rulesContextKey`. See
+   `RULES_CONTEXT_KEY` and `PREAPPROVAL_CONTEXT_KEY` in `reference-registry/src/daml.ts` to your new
+   `rulesContextKey` and `preapprovalContextKey`. See
    [Serve your own templates](../reference-registry/README.md#serve-your-own-templates).
 
 ## Write your own templates
@@ -246,6 +248,15 @@ Each check passes, fails, warns or is skipped:
   still be sound: a copied, lost or altered item, or wrong events, is a failure.
 - **Skipped:** the adapter says that you do not have this part. Read these lines. A check that is
   skipped by mistake proves nothing.
+
+A report without failures is not proof of a correct implementation. The module header of
+`Conformance.daml` lists what the suite does not cover. Version 0.1.0 also has two gaps in its burn
+checks, so test these yourself if you accept burns:
+
+- It sends no invalid burn from the owner. Check that you refuse to burn a locked item, a part of an
+  item, and an item after `executeBefore`.
+- It tries a burn by a stranger, but not by the registry. Check that the registry alone cannot burn
+  a holder's item through the transfer factory, unless the item says `revocable = Some True`.
 
 `dpm test` prints nothing for a test that passes. To see the lines, run the script itself. For the
 cards, 6 checks pass and 30 are skipped:

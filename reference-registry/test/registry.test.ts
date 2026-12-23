@@ -368,6 +368,11 @@ describe('transfer factory', () => {
       // Only the exact constant means no owner: a party that shares its hint is an ordinary receiver.
       const ordinary = await r.transferFactory('v1', v1('cip-112_no-owner::fixture', {}), true);
       assert.equal(ordinary.transferKind, 'offer');
+      // The ledger completes a transfer between two accounts of the sender at once, but not one that a provider must accept.
+      const own = await r.transferFactory('v1', v1(ALICE, { 'cip-112/receiver.id': 'savings' }), true);
+      assert.equal(own.transferKind, 'direct');
+      const provided = { 'cip-112/receiver.id': 'savings', 'cip-112/receiver.provider': OPERATOR };
+      assert.equal((await r.transferFactory('v1', v1(ALICE, provided), true)).transferKind, 'offer');
     });
 
     it('answers with an offer when the pre-approval does not cover the transfer', async () => {

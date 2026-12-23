@@ -396,8 +396,9 @@ export class Registry {
     let transferKind: TransferFactoryWithChoiceContext['transferKind'] = 'offer';
     if (burn) {
       transferKind = 'direct';
-    } else if (version === 'v2') {
-      const actors = stringList(args, 'actors', 'choiceArguments');
+    } else {
+      // Splice's V1 wrapper transfers as the sender alone.
+      const actors = version === 'v2' ? stringList(args, 'actors', 'choiceArguments') : [sender.owner];
       if (accountParties(this.admin, receiver).every((party) => actors.includes(party))) transferKind = 'direct';
     }
     const values: ChoiceContextData['values'] = {};

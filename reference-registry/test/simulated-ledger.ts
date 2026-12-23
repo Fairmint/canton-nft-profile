@@ -44,6 +44,18 @@ type Command = {
 
 class Refused extends Error {}
 
+/**
+ * The argument fields each simulated choice declares. A command must name them all, a `null` for each `None`, so that
+ * one built for an older version of a choice fails here.
+ */
+const CHOICE_FIELDS: Record<string, readonly string[]> = {
+  NftRules_DeclareCollection: ['collectionId', 'uniqueness'],
+  NftRules_OfferMint: ['receiver', 'item', 'collectionCid', 'requestedAt', 'executeBefore', 'reason', 'preapprovalCid'],
+  TransferInstruction_Accept: ['actors', 'extraArgs'],
+  TransferFactory_Transfer: ['transfer', 'actors', 'extraArgs'],
+  Nft_PublicFetch: ['actors'],
+};
+
 /** A Daml `require` (`assertMsg`) failure as Canton's JSON API words it in a submission's cause. */
 const assertionFailed = (message: string) =>
   new Refused(
@@ -273,6 +285,11 @@ export class SimulatedLedger implements LedgerReader {
       const exercise = command.ExerciseCommand;
       if (exercise === undefined) throw new Refused('unknown command');
       const arg = exercise.choiceArgument;
+      const given = Object.keys(arg).sort().join(', ');
+      const declared = CHOICE_FIELDS[exercise.choice]?.toSorted().join(', ');
+      if (declared !== undefined && given !== declared) {
+        throw new Refused(`${exercise.choice} takes ${declared}, not ${given}`);
+      }
       this.reachable(exercise.contractId, actAs, disclosed);
       const assigned = this.synchronizerOf.get(exercise.contractId) ?? SYNCHRONIZER_ID;
       if (assigned !== synchronizerId) throw new Refused(`contract ${exercise.contractId} is on ${assigned}`);

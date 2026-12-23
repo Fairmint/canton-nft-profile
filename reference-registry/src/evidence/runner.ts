@@ -24,9 +24,10 @@
  * Steps 3 to 5 are a generic token-standard wallet: each holder knows only the registry's off-ledger API and its own
  * Ledger API connection. It finds its instructions and holdings through the CIP-0112 (V2) interfaces, and exercises
  * `TransferInstruction_Accept` and `TransferFactory_Transfer` with exactly the choice context and disclosed contracts
- * the registry returned. The wallet's code names no reference template. Its submissions are pinned like the rest of the
- * run, to the reference and transfer-instruction interface package ids and the run's synchronizer, so the report names
- * the code every step ran; the evidence does not show which packages a wallet's participant would pick on its own.
+ * the registry returned, except that holder A leaves out holder B's pre-approval (`withoutPreapproval`). The wallet's
+ * code names no reference template. Its submissions are pinned like the rest of the run, to the reference and
+ * transfer-instruction interface package ids and the run's synchronizer, so the report names the code every step ran;
+ * the evidence does not show which packages a wallet's participant would pick on its own.
  *
  * `planEvidence` runs step 0 and reads what step 1 would do, without writing: a machine-readable plan.
  *
@@ -783,6 +784,7 @@ export async function runEvidence(options: EvidenceOptions): Promise<EvidenceRep
               requestedAt: new Date(time.getTime() - 60_000).toISOString(),
               executeBefore: new Date(time.getTime() + DAY_MS).toISOString(),
               reason: 'Milestone 1 evidence',
+              preapprovalCid: null,
             },
           },
         },

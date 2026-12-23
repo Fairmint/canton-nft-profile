@@ -370,7 +370,10 @@ describe('transfer factory', () => {
       assert.equal(ordinary.transferKind, 'offer');
       // The ledger completes a transfer between two accounts of the sender at once, but not one that a provider must accept.
       const own = await r.transferFactory('v1', v1(ALICE, { 'cip-112/receiver.id': 'savings' }), true);
-      assert.equal(own.transferKind, 'direct');
+      assert.equal(own.transferKind, 'self');
+      const ownSavings: Account = { owner: ALICE, provider: null, id: 'savings' };
+      const ownV2 = await r.transferFactory('v2', v2TransferRequest('h-1', ownSavings, [ALICE]), true);
+      assert.equal(ownV2.transferKind, 'self');
       const provided = { 'cip-112/receiver.id': 'savings', 'cip-112/receiver.provider': OPERATOR };
       assert.equal((await r.transferFactory('v1', v1(ALICE, provided), true)).transferKind, 'offer');
       // The sender alone cannot act for an account with a provider, whatever the receiver.

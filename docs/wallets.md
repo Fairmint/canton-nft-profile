@@ -430,7 +430,8 @@ POST /registry/transfer-instruction/v2/transfer-factory
 The answer holds `factoryId`, `transferKind` and `choiceContext`, which has the same two fields as
 above. `transferKind` tells the user what will happen: `offer` means that the receiver must accept,
 `direct` that the transfer completes at once, for example because the receiver has
-[pre-approved](#pre-approve-a-registry) it. Submit it:
+[pre-approved](#pre-approve-a-registry) it, and `self` that it completes at once between two
+accounts of the same owner. Submit it:
 
 ```http
 POST /v2/commands/submit-and-wait-for-transaction

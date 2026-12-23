@@ -402,7 +402,9 @@ export class Registry {
       transferKind = 'direct';
     } else {
       const actors = version === 'v2' ? stringList(args, 'actors', 'choiceArguments') : [sender.owner];
-      if (accountParties(this.admin, receiver).every((party) => actors.includes(party))) transferKind = 'direct';
+      if (accountParties(this.admin, receiver).every((party) => actors.includes(party))) {
+        transferKind = receiver.owner === sender.owner ? 'self' : 'direct';
+      }
     }
     const values: ChoiceContextData['values'] = {};
     const disclosed: ActiveContract[] = [rules];

@@ -396,10 +396,12 @@ or a changed one, can answer differently:
   a receipt allocation, the ledger accepts any rules of the registry. There the server picks the
   rules whose operators match the contract the request acts on, else `REGISTRY_OPERATORS`, else the
   only one, and answers `409` when several remain.
-- **`transferKind`**, `direct` or `offer`: the server's prediction of what the ledger will do.
+- **`transferKind`**, `direct`, `self` or `offer`: the server's prediction of what the ledger will
+  do.
 - **Whether a transfer uses the receiver's pre-approval.** The transfer factory looks for one that
-  covers the transfer and names it in the context. If it names none, the transfer is an offer. If it
-  names one that does not fit, the ledger refuses the transfer.
+  covers the transfer and names it in the context. If it names none, the transfer is an offer,
+  unless the receiver authorizes it too. If it names one that does not fit, the ledger refuses the
+  transfer.
 - **Early refusals.** These give a clearer error, with status `400`. The ledger still decides.
   - The transfer factory refuses another registry's instrument, an input count other than one, an
     input that is not an active holding of the registry, an input that is not of the named

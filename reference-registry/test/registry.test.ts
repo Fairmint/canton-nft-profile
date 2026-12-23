@@ -3,13 +3,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import {
-  NO_OWNER_V1_PREFIX,
-  RULES_CONTEXT_KEY,
-  type Account,
-  type NftAllocation,
-  type NftPreapproval,
-} from '../src/daml.ts';
+import { NO_OWNER_V1, RULES_CONTEXT_KEY, type Account, type NftAllocation, type NftPreapproval } from '../src/daml.ts';
 import { LedgerError, type ActiveContract, type ActiveContractsOptions } from '../src/ledger.ts';
 import {
   INSTRUMENT_NOT_FOUND,
@@ -367,11 +361,13 @@ describe('transfer factory', () => {
       await rejects(r.transferFactory('v1', v1(BOB, { 'cip-112/receiver.id': 7 }), true), 400);
       // The item is in the sender's basic account.
       await rejects(r.transferFactory('v1', v1(BOB, { 'cip-112/sender.id': 'savings' }), true), 400);
-      const noOwner = `${NO_OWNER_V1_PREFIX}fixture`;
-      const burn = await r.transferFactory('v1', v1(noOwner, { 'cip-112/receiver.id': 'cip-112/burn' }), true);
+      const burn = await r.transferFactory('v1', v1(NO_OWNER_V1, { 'cip-112/receiver.id': 'cip-112/burn' }), true);
       assert.equal(burn.transferKind, 'direct');
       assert.deepEqual(burn.choiceContext.choiceContextData, { values: {} });
-      await rejects(r.transferFactory('v1', v1(noOwner, {}), true), 400);
+      await rejects(r.transferFactory('v1', v1(NO_OWNER_V1, {}), true), 400);
+      // Only the exact constant means no owner: a party that shares its hint is an ordinary receiver.
+      const ordinary = await r.transferFactory('v1', v1('cip-112_no-owner::fixture', {}), true);
+      assert.equal(ordinary.transferKind, 'offer');
     });
 
     it('answers with an offer when the pre-approval does not cover the transfer', async () => {

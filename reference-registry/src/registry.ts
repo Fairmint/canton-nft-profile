@@ -3,7 +3,7 @@
 import {
   BURN_ACCOUNT_ID,
   NFT_NAME_KEY,
-  NO_OWNER_V1_PREFIX,
+  NO_OWNER_V1,
   PREAPPROVAL_CONTEXT_KEY,
   REFERENCE_NAMES,
   RULES_CONTEXT_KEY,
@@ -881,7 +881,7 @@ function accountOf(version: 'v1' | 'v2', transfer: Record<string, unknown>, fiel
       throw new RegistryError(400, `${path}.meta.values: must be a map of strings`);
     }
     return {
-      owner: owner.startsWith(NO_OWNER_V1_PREFIX) ? null : owner,
+      owner: owner === NO_OWNER_V1 ? null : owner,
       provider: provider !== undefined && PARTY.test(provider) ? provider : null,
       id,
     };

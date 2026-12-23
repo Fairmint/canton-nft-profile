@@ -110,11 +110,8 @@ export const SOULBOUND_TRANSFER_REFUSAL = 'mode: a soulbound item cannot be tran
 /** The id of the token standard's burn account (`burnAccount` in `splice-token-standard-utils`): no owner, no provider. */
 export const BURN_ACCOUNT_ID = 'cip-112/burn';
 
-/**
- * How the party starts that V1 names as the owner of an account without one (`specialAccountOwnerStubV1`, same
- * package).
- */
-export const NO_OWNER_V1_PREFIX = 'cip-112_no-owner::';
+/** The party V1 names as the owner of an account without one (`specialAccountOwnerStubV1`, same package). */
+export const NO_OWNER_V1 = 'cip-112_no-owner::1220000000000000000000000000000000000000000000000000000000000000abcd';
 
 export type Party = string;
 

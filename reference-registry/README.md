@@ -255,7 +255,8 @@ ledger still decides everything else, such as the requested times and the actors
   locked item, a burn when the rules do not accept burns, a receiver with no owner that is not the
   burn account, a soulbound item (other than a burn) and a self-transfer. An item is locked when its
   lock has no `expiresAt` or one more than a minute ahead; a lock closer to its expiry is left to
-  the ledger, whose clock may differ.
+  the ledger, whose clock may differ. It also refuses a V1 transfer from an account with another
+  provider, because a V1 transfer acts as the sender alone; such an account needs V2.
 - The allocation factory refuses an instrument of another admin, legs that name no item of this
   registry, more than one input, an input that is not an active item of this registry or that no leg
   names, and a soulbound item.

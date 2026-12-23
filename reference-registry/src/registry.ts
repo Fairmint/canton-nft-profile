@@ -393,11 +393,14 @@ export class Registry {
         'choiceArguments.transfer.receiver: an item cannot be transferred to its own account (a self-transfer splits or merges holdings)'
       );
     }
+    // Splice's V1 wrapper transfers as the sender alone, so it cannot act for an account with another provider.
+    if (version === 'v1' && accountParties(this.admin, sender).some((party) => party !== sender.owner)) {
+      throw new RegistryError(400, 'choiceArguments.transfer.sender: the account has a provider; use the V2 interface');
+    }
     let transferKind: TransferFactoryWithChoiceContext['transferKind'] = 'offer';
     if (burn) {
       transferKind = 'direct';
     } else {
-      // Splice's V1 wrapper transfers as the sender alone.
       const actors = version === 'v2' ? stringList(args, 'actors', 'choiceArguments') : [sender.owner];
       if (accountParties(this.admin, receiver).every((party) => actors.includes(party))) transferKind = 'direct';
     }

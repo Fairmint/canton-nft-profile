@@ -373,6 +373,17 @@ describe('transfer factory', () => {
       assert.equal(own.transferKind, 'direct');
       const provided = { 'cip-112/receiver.id': 'savings', 'cip-112/receiver.provider': OPERATOR };
       assert.equal((await r.transferFactory('v1', v1(ALICE, provided), true)).transferKind, 'offer');
+      // The sender alone cannot act for an account with a provider, whatever the receiver.
+      const custodied: Account = { owner: ALICE, provider: OPERATOR, id: '' };
+      const inCustody = holding('h-1', ALICE, 'posters', '1', TRANSFERABLE);
+      inCustody.payload.holding.account = custodied;
+      const c = registry(new FakeLedger([rules('rules-1'), inCustody]));
+      for (const receiver of [ALICE, BOB]) {
+        await rejects(c.transferFactory('v1', v1(receiver, { 'cip-112/sender.provider': OPERATOR }), true), 400);
+      }
+      const viaV2 = v2TransferRequest('h-1', basic(BOB), [ALICE, OPERATOR]);
+      viaV2.choiceArguments.transfer.sender = custodied;
+      assert.equal((await c.transferFactory('v2', viaV2, true)).transferKind, 'offer');
     });
 
     it('answers with an offer when the pre-approval does not cover the transfer', async () => {

@@ -30,9 +30,10 @@ authority.
 **The ledger enforces**, if at least one operator is independent of the registry and signs nothing
 outside this package's choices:
 
-- No item enters an account without the consent of the account's parties.
+- No item enters an account without the consent of the account's parties, given for the item or in
+  advance (`NftPreapproval`).
 - An item that is not revocable is also signed by its owner. Nobody can move, burn or revoke it
-  without the owner.
+  without the owner, who may give this consent by opening a transfer.
 - A soulbound item can only be burned, never transferred or allocated.
 - An item moves whole. Both sides of its settlement leg settle in one transaction, or neither does.
 - In a collection with enforced uniqueness, a token id is never issued twice.
@@ -44,7 +45,9 @@ outside this package's choices:
 - An item's content. The registry can replace the `meta` of any unlocked item.
 - Uniqueness in a collection that does not enforce it on the ledger.
 - Availability. An item cannot move while a participant that must confirm for one of its operators
-  is down.
+  is down. A pre-approved mint or transfer also needs the participants of the receiving account's
+  parties. While one of those is down, the registry or the sender can still make an offer, by naming
+  no pre-approval.
 
 **The registry server proves nothing.** Its answers are statements of whoever runs it. A wrong
 answer can hide an item or make a transaction fail. It cannot move an item, if the wallet checks the
@@ -53,7 +56,8 @@ factory it is given.
 **What you check yourself:**
 
 - A wallet checks the package id in `templateId`, and that the registry and the expected operators
-  signed, before it shows an item as genuine or exercises a choice.
+  signed, before it shows an item as genuine or exercises a choice. A pre-approved item arrives
+  without a choice of the wallet, so its pre-approval should name the operators.
 - A verifier does the same through `Nft_PublicFetch`, with party ids it got independently.
 - Before an operator approves a proposal for rules, it ends every other proposal of the registry
   that it approved, and then checks that the registry has no rules contract yet. It also checks
@@ -92,6 +96,7 @@ All templates are in
 | `NftCollection`             | the registry, the operators                                                                        |                                |
 | `NftHolding`                | the registry, the operators, and the account's parties unless the item has `revocable = Some True` | the account's parties          |
 | `NftTransferInstruction`    | the registry, the operators, the sender account's parties (the registry, for a mint offer)         | the receiver account's parties |
+| `NftPreapproval`            | the receiving account's parties                                                                    | the registry                   |
 | `NftAllocation`             | the registry, the operators, the authorizer account's parties                                      | the settlement's executors     |
 | `NftAllocatedItem`          | the registry, the operators                                                                        | the sender account's parties   |
 | `NftSettlementBatch`        | the registry, the operators                                                                        |                                |
@@ -123,6 +128,8 @@ A transfer instruction shows its receiver the item before the receiver accepts, 
 | `TransferFactory_Transfer` (V2, and V1 through it)                          | the sender account's parties, and optionally the receiver account's        |
 | `TransferInstruction_Accept`, `TransferInstruction_Reject`                  | the receiver account's parties                                             |
 | `TransferInstruction_Withdraw`                                              | the sender account's parties (the registry, for a mint offer)              |
+| `NftPreapproval_Accept`                                                     | the registry                                                               |
+| `NftPreapproval_Cancel`                                                     | any one of the receiving account's parties                                 |
 | `AllocationFactory_Allocate`                                                | the authorizer account's parties                                           |
 | `SettlementFactory_SettleBatch`                                             | the settlement's executors                                                 |
 | `Allocation_Settle`                                                         | the registry and the executors                                             |
@@ -142,6 +149,13 @@ The limits of each choice:
   twice is refused, in any collection. An instrument id that contains the full party id of the
   receiving account's owner or provider is refused. The ledger finds no other personal data in an
   id: a name, an account number or an encoded party id passes.
+- **`NftPreapproval_Accept`** accepts a mint offer or a pending transfer in the receiver's name. The
+  instruction must be this registry's, under the operators of the rules it names, for exactly the
+  pre-approved account, and in a covered collection. If the pre-approval names `operators`, they
+  must be the same. A transfer needs `coversTransfers`. It is refused from `expiresAt` on. The rules
+  and the transfer factory exercise it when they are given a pre-approval, in the transaction that
+  creates the instruction. The registry can also exercise it directly for an offer or transfer that
+  is still open. The registry cannot create, change or extend a pre-approval.
 - **`NftCollection_Reserve(All)`** is refused for a token id the record already holds. The registry
   can also exercise it directly. That uses up token ids without issuing anything, and cannot weaken
   uniqueness.
@@ -179,18 +193,25 @@ trust, with at least one operator independent of the registry. Without one, see
 [No independent operator](#no-independent-operator).
 
 - **Consent.** No choice of the package puts an item into an account whose parties did not consent:
-  by accepting a mint offer or a transfer, by acting in a one-step transfer, or by allocating the
-  receiving side of a settlement.
+  by accepting a mint offer or a transfer, by acting in a one-step transfer, by allocating the
+  receiving side of a settlement, or in advance with an `NftPreapproval`. A pre-approval that does
+  not fit refuses the mint or transfer that names it. It does not fall back to an offer.
+- **A pre-approval runs only this package's code.** `NftPreapproval_Accept` has the receiver's
+  authority, and the registry chooses its contracts. It fetches them as this package's
+  `NftTransferInstruction` and `NftRules` first, so a contract of another template makes the
+  transaction fail and cannot act as the receiver.
 - **Custody follows `revocable`, fixed at issuance.** An item that is not revocable (`Some False` or
   `None`) is also signed by the account's parties. The ledger refuses any move, burn or revocation
   of it without them. A revocable item (`Some True`) is signed by the registry and its operators
   only.
-- **What the registry can do to a holding without the owner.** Through the package's choices, three
+- **What the registry can do to a holding without the owner.** Through the package's choices, four
   things, revocable or not unless stated:
   - revoke it, only if it is revocable;
   - replace its `meta` while it is unlocked (`NftHolding_UpdateContent`);
   - unlock it to its owner once the transfer it is locked for has lapsed
-    (`NftTransferInstruction_Expire`).
+    (`NftTransferInstruction_Expire`);
+  - complete the transfer it is locked for, which its owner opened, if the receiver has pre-approved
+    transfers (`NftPreapproval_Accept`).
 
   With every operator that signs the holding and every new one, it can also replace the holding's
   operators while it is unlocked. Mode, uniqueness, `revocable` and `supersedes` never change: every
@@ -235,12 +256,12 @@ trust, with at least one operator independent of the registry. Without one, see
 
 ### Locks
 
-| Item locked by                        | Until                                                                                                                                                              |
-| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| a pending transfer                    | the receiver accepts (before `executeBefore`) or rejects, the sender withdraws, or the registry expires it (from `executeBefore` on)                               |
-| an allocation with a deadline         | it settles, is withdrawn or cancelled, or the deadline passes. A `committed` one cannot be withdrawn before the deadline                                           |
-| an allocation without a deadline      | it settles, is withdrawn or cancelled                                                                                                                              |
-| a `committed` one, without a deadline | the executors settle or cancel it. Neither the owner nor the registry can ever end it, except by revoking a revocable item. **A wallet warns before it signs one** |
+| Item locked by                        | Until                                                                                                                                                                                                                   |
+| ------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| a pending transfer                    | the receiver accepts (before `executeBefore`) or rejects, the registry accepts it with the receiver's pre-approval (before `executeBefore`), the sender withdraws, or the registry expires it (from `executeBefore` on) |
+| an allocation with a deadline         | it settles, is withdrawn or cancelled, or the deadline passes. A `committed` one cannot be withdrawn before the deadline                                                                                                |
+| an allocation without a deadline      | it settles, is withdrawn or cancelled                                                                                                                                                                                   |
+| a `committed` one, without a deadline | the executors settle or cancel it. Neither the owner nor the registry can ever end it, except by revoking a revocable item. **A wallet warns before it signs one**                                                      |
 
 - Revoking a locked item ends its instruction or allocation in the same transaction.
 - `executeBefore` has no upper limit. Until it, the registry cannot expire the transfer, so a
@@ -375,7 +396,12 @@ or a changed one, can answer differently:
   a receipt allocation, the ledger accepts any rules of the registry. There the server picks the
   rules whose operators match the contract the request acts on, else `REGISTRY_OPERATORS`, else the
   only one, and answers `409` when several remain.
-- **`transferKind`**, `direct` or `offer`: the server's prediction of what the ledger will do.
+- **`transferKind`**, `direct`, `self` or `offer`: the server's prediction of what the ledger will
+  do.
+- **Whether a transfer uses the receiver's pre-approval.** The transfer factory looks for one that
+  covers the transfer and names it in the context. If it names none, the transfer is an offer,
+  unless the receiver authorizes it too. If it names one that does not fit, the ledger refuses the
+  transfer.
 - **Early refusals.** These give a clearer error, with status `400`. The ledger still decides.
   - The transfer factory refuses another registry's instrument, an input count other than one, an
     input that is not an active holding of the registry, an input that is not of the named
@@ -398,6 +424,8 @@ not otherwise see, to anyone who knows the instruction's or allocation's contrac
 - Accept, reject and withdraw of a transfer, and withdraw and cancel of an allocation, disclose the
   sender's locked `NftHolding` and the `NftAllocatedItem`, with their owner, `meta` and `Nft` view.
 - The settlement factory discloses every named allocation's locked holding and allocated item.
+- The transfer factory discloses the receiver's pre-approval, if it uses one, with its operators,
+  collections and expiry. The caller must name an active holding and its account.
 
 **The server assumes one synchronizer** (the Canton service that orders a contract's transactions).
 For a contract it reads by id, it reports the synchronizer on which the contract was created. After
@@ -439,6 +467,13 @@ approve each item. Consequences:
   `NftTransferInstruction` does not check that the item's collection is declared, its uniqueness or
   its reservation. Only `NftRules_OfferMint(s)` does. Accepting a directly created mint offer
   creates a holding that no uniqueness record covers.
+- **A pre-approval that names no operators covers such contracts.** With `operators = None`, the
+  registry alone can create rules and a mint offer that name no operators, and accept the offer for
+  the receiver. The item then arrives without an operator's signature, in a collection that nobody
+  checked. It can even carry the id of an issued item of an enforced collection. A pre-approval that
+  names the operators refuses it (`test_preapproval_names_operators` in
+  [`Test/daml/NftConformance/TestPreapproval.daml`](Test/daml/NftConformance/TestPreapproval.daml)).
+  After a change of operators, the holder creates a new one.
 - **`supersedes` is the registry's statement.** The ledger checks only that an item does not
   supersede itself (`nftViewProblems`). It may name any instrument, another registry's included.
 - **Other templates.** `Holding`, `TransferInstruction` and `Nft` are open interfaces. Anyone can
@@ -453,8 +488,9 @@ approve each item. Consequences:
 A **holder** knows whether it consented to each item. An item that is not revocable cannot appear
 without the holder's authority. A revocable item can: the registry and its operators can create one
 in any account. Any item the holder did not consent to receive (by accepting, by acting in a
-one-step transfer, or by allocating) did not come through the package's choices. A holder cannot
-tell whether a mint offer it accepted came from `NftRules_OfferMint` or was created directly.
+one-step transfer, by allocating, or with a pre-approval) did not come through the package's
+choices. A holder cannot tell whether a mint offer it accepted came from `NftRules_OfferMint` or was
+created directly.
 
 A **verifier** that has only the item checks it with `Nft_PublicFetch` on the disclosed contract
 (profile CIP, section 9). The ledger reports the signatories. The holding view and the `Nft` view

@@ -19,6 +19,8 @@ export interface ActiveContractsOptions {
   offset?: number;
   /** Whether to read created-event blobs, which only disclosure needs; default true. Without, they are empty. */
   includeBlobs?: boolean;
+  /** Ends the whole read, all its pages, with a `LedgerError` when it aborts. */
+  signal?: AbortSignal;
 }
 
 /**
@@ -111,22 +113,26 @@ export class JsonApiLedger implements LedgerReader {
   }
 
   async ledgerEnd(): Promise<number> {
-    const end = (await this.request('GET', '/v2/state/ledger-end')) as { offset?: number } | null;
+    return this.readLedgerEnd();
+  }
+
+  private async readLedgerEnd(signal?: AbortSignal): Promise<number> {
+    const end = (await this.request('GET', '/v2/state/ledger-end', undefined, signal)) as { offset?: number } | null;
     if (typeof end?.offset !== 'number') throw new LedgerError('ledger-end: no offset in the response');
     return end.offset;
   }
 
   async activeContracts(templateRef: string, options: ActiveContractsOptions = {}): Promise<ActiveContract[]> {
-    const includeBlobs = options.includeBlobs ?? true;
+    const { includeBlobs = true, signal } = options;
     // One offset for every page: a page token is only valid at the offset and event format it was made with.
     const query = {
-      activeAtOffset: options.offset ?? (await this.ledgerEnd()),
+      activeAtOffset: options.offset ?? (await this.readLedgerEnd(signal)),
       eventFormat: this.eventFormat({
         TemplateFilter: { value: { templateId: templateRef, includeCreatedEventBlob: includeBlobs } },
       }),
     };
     const contracts: ActiveContract[] = [];
-    for (const { contractEntry } of await this.activeContractEntries(query)) {
+    for (const { contractEntry } of await this.activeContractEntries(query, signal)) {
       // Entries without an active contract are reassignments in flight.
       const active = contractEntry?.JsActiveContract;
       if (active != null) contracts.push(toActiveContract(active.createdEvent, active.synchronizerId, includeBlobs));
@@ -134,19 +140,16 @@ export class JsonApiLedger implements LedgerReader {
     return contracts;
   }
 
-  private async activeContractEntries(query: object): Promise<JsActiveContractsEntry[]> {
+  private async activeContractEntries(query: object, signal?: AbortSignal): Promise<JsActiveContractsEntry[]> {
     const entries: JsActiveContractsEntry[] = [];
     let pageToken: string | undefined;
     do {
       let page: { activeContracts?: JsActiveContractsEntry[]; nextPageToken?: string | null } | null;
       try {
-        page = (await this.request('POST', '/v2/state/active-contracts-page', {
-          ...query,
-          maxPageSize: this.pageSize,
-          ...(pageToken !== undefined && { pageToken }),
-        })) as typeof page;
+        const body = { ...query, maxPageSize: this.pageSize, ...(pageToken !== undefined && { pageToken }) };
+        page = (await this.request('POST', '/v2/state/active-contracts-page', body, signal)) as typeof page;
       } catch (error) {
-        if (pageToken === undefined && isMissingRoute(error)) return this.unpagedActiveContractEntries(query);
+        if (pageToken === undefined && isMissingRoute(error)) return this.unpagedActiveContractEntries(query, signal);
         throw error;
       }
       if (!Array.isArray(page?.activeContracts)) {
@@ -158,8 +161,8 @@ export class JsonApiLedger implements LedgerReader {
     return entries;
   }
 
-  private async unpagedActiveContractEntries(query: object): Promise<JsActiveContractsEntry[]> {
-    const entries = await this.request('POST', '/v2/state/active-contracts', query);
+  private async unpagedActiveContractEntries(query: object, signal?: AbortSignal): Promise<JsActiveContractsEntry[]> {
+    const entries = await this.request('POST', '/v2/state/active-contracts', query, signal);
     if (!Array.isArray(entries)) throw new LedgerError('active-contracts: the response is not a list');
     return entries as JsActiveContractsEntry[];
   }
@@ -188,19 +191,20 @@ export class JsonApiLedger implements LedgerReader {
     return { filtersByParty: { [this.adminParty]: { cumulative: [{ identifierFilter }] } }, verbose: true };
   }
 
-  private async request(method: 'GET' | 'POST', path: string, body?: unknown): Promise<unknown> {
+  private async request(method: 'GET' | 'POST', path: string, body?: unknown, signal?: AbortSignal): Promise<unknown> {
     const headers: Record<string, string> = { accept: 'application/json' };
     if (body !== undefined) headers['content-type'] = 'application/json';
+    const deadline = AbortSignal.any([AbortSignal.timeout(this.timeoutMs), ...(signal === undefined ? [] : [signal])]);
     let response: Response;
     let text: string;
     try {
-      const token = typeof this.token === 'function' ? await this.token() : this.token;
+      const token = typeof this.token === 'function' ? await before(deadline, this.token()) : this.token;
       if (token !== undefined && token !== '') headers.authorization = `Bearer ${token}`;
       response = await this.fetchFn(`${this.url}${path}`, {
         method,
         headers,
         ...(body !== undefined && { body: JSON.stringify(body) }),
-        signal: AbortSignal.timeout(this.timeoutMs),
+        signal: deadline,
       });
       text = await response.text();
     } catch (error) {
@@ -215,6 +219,21 @@ export class JsonApiLedger implements LedgerReader {
     } catch {
       throw new LedgerError(`${method} ${path}: the response is not JSON`);
     }
+  }
+}
+
+/** The promise's value, or the signal's reason if it aborts first: a token function takes no signal of its own. */
+async function before<T>(signal: AbortSignal, promise: Promise<T>): Promise<T> {
+  let abort = () => {};
+  const aborted = new Promise<never>((_, reject) => {
+    abort = () => reject(signal.reason);
+    if (signal.aborted) abort();
+    else signal.addEventListener('abort', abort, { once: true });
+  });
+  try {
+    return await Promise.race([promise, aborted]);
+  } finally {
+    signal.removeEventListener('abort', abort);
   }
 }
 

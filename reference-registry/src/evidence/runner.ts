@@ -24,9 +24,10 @@
  * Steps 3 to 5 are a generic token-standard wallet: each holder knows only the registry's off-ledger API and its own
  * Ledger API connection. It finds its instructions and holdings through the CIP-0112 (V2) interfaces, and exercises
  * `TransferInstruction_Accept` and `TransferFactory_Transfer` with exactly the choice context and disclosed contracts
- * the registry returned. The wallet's code names no reference template. Its submissions are pinned like the rest of the
- * run, to the reference and transfer-instruction interface package ids and the run's synchronizer, so the report names
- * the code every step ran; the evidence does not show which packages a wallet's participant would pick on its own.
+ * the registry returned, except that holder A leaves out holder B's pre-approval (`withoutPreapproval`). The wallet's
+ * code names no reference template. Its submissions are pinned like the rest of the run, to the reference and
+ * transfer-instruction interface package ids and the run's synchronizer, so the report names the code every step ran;
+ * the evidence does not show which packages a wallet's participant would pick on its own.
  *
  * `planEvidence` runs step 0 and reads what step 1 would do, without writing: a machine-readable plan.
  *
@@ -40,6 +41,7 @@
 import {
   NFT_ID_NAMESPACE,
   NFT_NAME_KEY,
+  PREAPPROVAL_CONTEXT_KEY,
   REFERENCE_PACKAGE_MIN_VERSION,
   REFERENCE_PACKAGE_NAME,
   SOULBOUND_TRANSFER_REFUSAL,
@@ -253,6 +255,24 @@ interface TransferFactoryReply {
   factoryId: string;
   transferKind: string;
   choiceContext: RegistryChoiceContext;
+}
+
+/**
+ * The same factory without the receiver's pre-approval, which makes the transfer an offer: the run shows the offer and
+ * its acceptance, also when holder B has pre-approved the registry.
+ */
+function withoutPreapproval(factory: TransferFactoryReply): TransferFactoryReply {
+  const { choiceContextData, disclosedContracts } = factory.choiceContext;
+  const { [PREAPPROVAL_CONTEXT_KEY]: preapproval, ...values } = choiceContextData.values;
+  if (preapproval === undefined) return factory;
+  return {
+    ...factory,
+    transferKind: 'offer',
+    choiceContext: {
+      choiceContextData: { ...choiceContextData, values },
+      disclosedContracts: disclosedContracts.filter((contract) => contract.contractId !== preapproval.value),
+    },
+  };
 }
 
 function account(party: Party) {
@@ -764,6 +784,7 @@ export async function runEvidence(options: EvidenceOptions): Promise<EvidenceRep
               requestedAt: new Date(time.getTime() - 60_000).toISOString(),
               executeBefore: new Date(time.getTime() + DAY_MS).toISOString(),
               reason: 'Milestone 1 evidence',
+              preapprovalCid: null,
             },
           },
         },
@@ -807,13 +828,14 @@ export async function runEvidence(options: EvidenceOptions): Promise<EvidenceRep
 
   // 4. Holder A transfers the transferable item to holder B, who accepts.
   const transfer = walletA.transferOf(mintedTransferable.contractId, transferableId, holderB, now());
-  const factoryReply = await eventually(async () => {
+  const factoryAnswer = await eventually(async () => {
     const reply = await walletA.requestTransferFactory(transfer);
     if (reply.status !== 200) {
       throw new EvidenceError(`registry transfer factory: HTTP ${reply.status} ${registryErrorOf(reply.body)}`);
     }
     return reply.body as TransferFactoryReply;
   }, visibility);
+  const factoryReply = withoutPreapproval(factoryAnswer);
   if (factoryReply.transferKind !== 'offer') {
     throw new EvidenceError(`registry transfer factory: transferKind ${factoryReply.transferKind}, expected offer`);
   }

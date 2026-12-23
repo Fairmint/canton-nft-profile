@@ -1,0 +1,731 @@
+-- | Pre-approvals in the reference implementation (`NftPreapproval`): a holder agrees in advance, so
+-- items of the registry arrive without an accept step. The tests cover what a pre-approval allows
+-- (mints, batches and, if it says so, V2 and V1 transfers), every way it can fail to fit, and that
+-- the registry gets nothing else done with the holder's authority.
+module NftConformance.TestPreapproval where
+
+import DA.Assert ((===))
+import DA.Foldable (forA_)
+import DA.List (sort)
+import DA.Map qualified as Map
+import DA.Optional (fromSome, fromSomeNote, isSome)
+import DA.TextMap qualified as TextMap
+import DA.Time (addRelTime, days, hours, microseconds)
+
+import Daml.Script
+
+import Splice.Api.Token.MetadataV1
+import Splice.Api.Token.HoldingV1 qualified as V1
+import Splice.Api.Token.HoldingV2 qualified as V2
+import Splice.Api.Token.NonFungible.V1
+import Splice.Api.Token.TransferEventsV2 qualified as TransferEventsV2
+import Splice.Api.Token.TransferInstructionV1 qualified as V1
+import Splice.Api.Token.TransferInstructionV2 qualified as V2
+import Splice.TokenStandard.Utils (accountParties, basicAccount, burnAccount, mintAccount, toAnyContractId)
+
+import Nft.Profile.Utils
+import Nft.Profile.Reference
+import Nft.Profile.Conformance
+import NftConformance.TestReference
+import NftConformance.TestReferenceAdmin (by, itemIn, offerBatch, updateOperators)
+
+
+-- Helpers
+----------
+
+-- | The widest pre-approval of mints: any operators, every collection, no expiry, no transfers.
+mintsTo : Registry -> V2.Account -> NftPreapproval
+mintsTo registry account = NftPreapproval with
+  admin = registry.admin
+  account
+  operators = None
+  collectionIds = None
+  coversTransfers = False
+  expiresAt = None
+
+-- | Create a pre-approval as a wallet does: one create command by the account's parties alone.
+preapprove : NftPreapproval -> Script (ContractId NftPreapproval)
+preapprove preapproval =
+  submit (actAs (accountParties preapproval.admin preapproval.account)) do createCmd preapproval
+
+-- | A mint that names a pre-approval, submitted by the registry alone.
+mintWith : Registry -> ContractId NftPreapproval -> V2.Account -> NftItem -> Script (Submission (ContractId V2.TransferInstruction))
+mintWith registry preapprovalCid receiver item = do
+  now <- getTime
+  pure $ by [registry.admin] $ exerciseCmd registry.rulesCid NftRules_OfferMint with
+    receiver
+    item
+    collectionCid = None
+    requestedAt = now
+    executeBefore = now `addRelTime` days 1
+    reason = "airdrop"
+    preapprovalCid = Some preapprovalCid
+
+poster : Registry -> Text -> NftItem
+poster registry tokenId = itemIn registry "posters" tokenId transferable
+
+-- | What the registry's off-ledger API answers for a transfer to a receiver with a pre-approval.
+preapprovedFactory : Registry -> ContractId NftPreapproval -> Script FactoryChoice
+preapprovedFactory registry preapprovalCid = do
+  factory <- factoryOf registry
+  disclosure <- fromSomeNote "pre-approval disclosure" <$> queryDisclosure registry.admin preapprovalCid
+  pure factory with
+    context = preapprovalContext preapprovalCid
+    disclosures = disclosure :: factory.disclosures
+
+preapprovalContext : ContractId NftPreapproval -> ChoiceContext
+preapprovalContext preapprovalCid = ChoiceContext with
+  values = TextMap.fromList [(preapprovalContextKey, AV_ContractId (toAnyContractId preapprovalCid))]
+
+openInstructions : Registry -> Script Int
+openInstructions registry = length <$> query @NftTransferInstruction registry.admin
+
+holdingsOf : Party -> Script [(ContractId V2.Holding, V2.HoldingView)]
+holdingsOf party = do
+  holdings <- queryInterface @V2.Holding party
+  pure [ (cid, view) | (cid, Some view) <- holdings ]
+
+completedHolding : V2.TransferInstructionResult -> Script (ContractId V2.Holding)
+completedHolding result = case result.output of
+  V2.TransferInstructionResult_Completed [cid] -> pure cid
+  other -> fail ("expected a completed transfer, got " <> show other)
+
+
+-- Mints
+--------
+
+-- | For every kind of item, a mint with a pre-approval arrives in one transaction of the registry
+-- alone, and gives what an accepted offer gives: the same holding, signed by the same parties, and
+-- one mint event. The pre-approval stays and serves the next mint.
+test_preapproved_mint : Script ()
+test_preapproved_mint = do
+  registry <- setupRegistry "pm" True
+  alice <- allocateParty "pm-alice"
+  let account = basicAccount alice
+      preapproval = mintsTo registry account
+  preapprovalCid <- preapprove preapproval
+  let kinds =
+        [ ("posters", "t", transferable), ("posters", "tr", transferableRevocable)
+        , ("licences", "s", soulbound), ("licences", "sp", soulboundPermanent) ]
+  forA_ kinds \(collectionId, tokenId, nft) -> do
+    let adapter = referenceAdapter "pm" registry collectionId nft
+        item = itemIn registry collectionId tokenId nft
+    (instructionCid, changes) <- submitChecked adapter =<< mintWith registry preapprovalCid account item
+    -- The offer was accepted, so it is no longer open.
+    open <- openInstructions registry
+    open === 0
+    gone <- queryInterfaceContractId @V2.TransferInstruction registry.admin instructionCid
+    gone === None
+    [holdingCid] <- pure (concatMap (.outputHoldingCids) changes)
+    holding <- holdingOf alice holdingCid
+    holding === itemHoldingView account item
+    view <- nftOf alice holdingCid
+    view === nft
+    [change] <- pure changes
+    change.account === account
+    change.inputHoldingCids === []
+    [ (leg.side, leg.otherside, leg.amount, leg.instrumentId) | leg <- change.transferLegSides ]
+      === [(TransferEventsV2.ReceiverSide, mintAccount, 1.0, item.instrumentId.id)]
+    -- Custody is that of an item accepted in the usual way.
+    acceptedCid <- issue adapter alice (tokenId <> "-accepted")
+    signatories <- forA [holdingCid, acceptedCid] \cid -> do
+      Some held <- queryContractId registry.admin (coerceContractId cid : ContractId NftHolding)
+      pure (sort (signatory held))
+    let [direct, accepted] = signatories
+    direct === accepted
+    (alice `elem` direct) === (nft.revocable /= Some True)
+  Some kept <- queryContractId registry.admin preapprovalCid
+  kept === preapproval
+
+-- | A batch mixes receivers with and without a pre-approval. The result names the items that have
+-- arrived; the others are offers as before. One that does not fit refuses the whole batch.
+test_preapproved_batch : Script ()
+test_preapproved_batch = do
+  registry <- setupRegistry "pb" True
+  let adapter = referenceAdapter "pb" registry "domains" enforced
+  alice <- allocateParty "pb-alice"
+  bob <- allocateParty "pb-bob"
+  carol <- allocateParty "pb-carol"
+  aliceCid <- preapprove (mintsTo registry (basicAccount alice))
+  carolCid <- preapprove (mintsTo registry (basicAccount carol)) with collectionIds = Some ["posters"]
+  let offer owner item preapprovalCid = NftMintOffer (basicAccount owner) item preapprovalCid
+      domain tokenId = itemIn registry "domains" tokenId enforced
+      idOf item = item.instrumentId.id
+  recordCid <- currentCollection registry "domains"
+  mustFailWithMessage "does not cover the item's collection" =<< offerBatch registry
+    [offer alice (domain "1") (Some aliceCid), offer carol (domain "2") (Some carolCid)]
+    [("domains", recordCid)]
+  -- The refused batch reserved nothing, so its ids are still free.
+  batch <- offerBatch registry
+    [ offer alice (domain "1") (Some aliceCid)
+    , offer bob (domain "2") None
+    , offer alice (domain "3") (Some aliceCid)
+    , offer carol (poster registry "1") (Some carolCid) ]
+    [("domains", recordCid)]
+  (result, changes) <- submitChecked adapter batch
+  let holdingCids = fromSome result.holdingCids
+  sort (map fst (TextMap.toList holdingCids)) ===
+    sort [idOf (domain "1"), idOf (domain "3"), idOf (poster registry "1")]
+  length changes === 3
+  sort (concatMap (.outputHoldingCids) changes) === sort (map snd (TextMap.toList holdingCids))
+  forA_ (TextMap.toList holdingCids) \(instrumentId, cid) -> do
+    holding <- holdingOf registry.admin cid
+    holding.instrumentId.id === instrumentId
+  held <- forA [alice, bob, carol] (fmap length . holdingsOf)
+  held === [2, 0, 1]
+  -- Bob did not pre-approve, so he still decides.
+  open <- openInstructions registry
+  open === 1
+  let [_, bobOfferCid, _, _] = result.instructionCids
+  _ <- acceptVia adapter bob bobOfferCid
+  -- Without a pre-approval, the result names no holding.
+  let Some nextRecord = TextMap.lookup "domains" result.collectionCids
+  (plain, plainChanges) <- submitChecked adapter =<<
+    offerBatch registry [offer alice (domain "4") None] [("domains", nextRecord)]
+  plain.holdingCids === None
+  plainChanges === []
+
+-- | Uniqueness is as for any other mint: an id is issued once.
+test_preapproved_mint_keeps_uniqueness : Script ()
+test_preapproved_mint_keeps_uniqueness = do
+  registry <- setupRegistry "pu" True
+  let adapter = referenceAdapter "pu" registry "domains" enforced
+  alice <- allocateParty "pu-alice"
+  preapprovalCid <- preapprove (mintsTo registry (basicAccount alice))
+  let mint = do
+        recordCid <- currentCollection registry "domains"
+        offerBatch registry
+          [NftMintOffer (basicAccount alice) (itemIn registry "domains" "1" enforced) (Some preapprovalCid)]
+          [("domains", recordCid)]
+  _ <- submitChecked adapter =<< mint
+  mustFailWithMessage "1 was already issued" =<< mint
+
+-- | The offer stays the default: a mint that names no pre-approval waits for the receiver, also if
+-- there is one. The registry can then use the pre-approval for the open offer, until its deadline.
+test_offer_is_the_default : Script ()
+test_offer_is_the_default = do
+  registry <- setupRegistry "pd" True
+  let adapter = referenceAdapter "pd" registry "posters" transferable
+  alice <- allocateParty "pd-alice"
+  preapprovalCid <- preapprove (mintsTo registry (basicAccount alice))
+  let accept offerCid = by [registry.admin] $ exerciseCmd preapprovalCid NftPreapproval_Accept with
+        instructionCid = coerceContractId offerCid
+        rulesCid = registry.rulesCid
+  (offerCid, _) <- submitChecked adapter =<< offerItem registry alice (poster registry "1") None
+  held <- holdingsOf alice
+  held === []
+  mustFail "the receiver using the pre-approval instead of accepting" $ (accept offerCid) with submitters = [alice]
+  (result, _) <- submitChecked adapter (accept offerCid)
+  _ <- completedHolding result
+  (lapsedCid, _) <- submitChecked adapter =<< offerItem registry alice (poster registry "2") None
+  passTime (days 1)
+  mustFailWithMessage "the transfer has expired" $ accept lapsedCid
+
+
+-- Limits
+---------
+
+test_preapproval_collections : Script ()
+test_preapproval_collections = do
+  registry <- setupRegistry "pc" True
+  let adapter = referenceAdapter "pc" registry "posters" transferable
+  alice <- allocateParty "pc-alice"
+  let account = basicAccount alice
+      licence = itemIn registry "licences" "1" soulbound
+      preapproval = mintsTo registry account
+  postersCid <- preapprove preapproval with collectionIds = Some ["posters"]
+  _ <- submitChecked adapter =<< mintWith registry postersCid account (poster registry "1")
+  mustFailWithMessage "does not cover the item's collection" =<< mintWith registry postersCid account licence
+  bothCid <- preapprove preapproval with collectionIds = Some ["posters", "licences"]
+  _ <- submitChecked adapter =<< mintWith registry bothCid account licence
+  -- One for every collection also covers a collection declared afterwards; a list does not.
+  everyCid <- preapprove preapproval
+  registry <- declareCollection registry "tickets" (Some NftUniqueness_Policy)
+  let ticket = itemIn registry "tickets" "1" transferable
+  mustFailWithMessage "does not cover the item's collection" =<< mintWith registry bothCid account ticket
+  _ <- submitChecked adapter =<< mintWith registry everyCid account ticket
+  pure ()
+
+-- | The pre-approval works until `expiresAt` and no longer from that moment on, for mints and for
+-- transfers.
+test_preapproval_expiry : Script ()
+test_preapproval_expiry = do
+  registry <- setupRegistry "pe" True
+  let adapter = referenceAdapter "pe" registry "posters" transferable
+  alice <- allocateParty "pe-alice"
+  bob <- allocateParty "pe-bob"
+  let account = basicAccount alice
+  firstCid <- issue adapter bob "b1"
+  secondCid <- issue adapter bob "b2"
+  now <- getTime
+  let expiresAt = now `addRelTime` hours 1
+      send preapprovalCid holdingCid =
+        transferVia (preapprovedFactory registry preapprovalCid) [bob] =<< basicTransfer bob alice holdingCid
+  preapprovalCid <- preapprove (mintsTo registry account) with coversTransfers = True; expiresAt = Some expiresAt
+  setTime (expiresAt `addRelTime` negate (microseconds 1))
+  _ <- submitChecked adapter =<< mintWith registry preapprovalCid account (poster registry "1")
+  _ <- submitChecked adapter =<< send preapprovalCid firstCid
+  setTime expiresAt
+  mustFailWithMessage "preapproval: has expired" =<< mintWith registry preapprovalCid account (poster registry "2")
+  mustFailWithMessage "preapproval: has expired" =<< send preapprovalCid secondCid
+  -- The registry cannot extend it, and a new one needs the receiver.
+  mustFail "the registry extending a pre-approval" $
+    by [registry.admin] (createCmd (mintsTo registry account) with expiresAt = Some (expiresAt `addRelTime` days 1))
+  -- An expired one can still be cancelled, and the usual offer still works.
+  submit alice do exerciseCmd preapprovalCid NftPreapproval_Cancel with party = alice
+  _ <- issue adapter alice "2"
+  pure ()
+
+-- | The receiver ends the pre-approval at any time. The registry and strangers cannot end or replace
+-- it.
+test_preapproval_cancel : Script ()
+test_preapproval_cancel = do
+  registry <- setupRegistry "px" True
+  let adapter = referenceAdapter "px" registry "posters" transferable
+  alice <- allocateParty "px-alice"
+  let account = basicAccount alice
+      preapproval = mintsTo registry account
+  mustFail "the registry creating a pre-approval" $
+    by (registry.admin :: registry.operators) (createCmd preapproval)
+  preapprovalCid <- preapprove preapproval
+  _ <- submitChecked adapter =<< mintWith registry preapprovalCid account (poster registry "1")
+  mustFailWithMessage "is not a party of the account" $
+    by [registry.admin] (exerciseCmd preapprovalCid NftPreapproval_Cancel with party = registry.admin)
+  mustFail "the registry cancelling in the receiver's name" $
+    by [registry.admin] (exerciseCmd preapprovalCid NftPreapproval_Cancel with party = alice)
+  mustFail "the registry archiving a pre-approval" $ by [registry.admin] (archiveCmd preapprovalCid)
+  submit alice do exerciseCmd preapprovalCid NftPreapproval_Cancel with party = alice
+  mustFail "a mint with a cancelled pre-approval" =<< mintWith registry preapprovalCid account (poster registry "2")
+  -- What has arrived stays, and the next item is an offer again.
+  _ <- issue adapter alice "2"
+  held <- holdingsOf alice
+  length held === 2
+
+-- | A pre-approval is for one registry and one account. The disclosures show that the refusal is not
+-- for a contract the submitter does not see.
+test_preapproval_admin_and_account : Script ()
+test_preapproval_admin_and_account = do
+  registry <- setupRegistry "pa" True
+  other <- setupRegistry "pa-other" True
+  alice <- allocateParty "pa-alice"
+  bob <- allocateParty "pa-bob"
+  let account = basicAccount alice
+  otherCid <- preapprove (mintsTo other account)
+  Some otherDisclosure <- queryDisclosure other.admin otherCid
+  foreign <- mintWith registry otherCid account (poster registry "1")
+  mustFail "a mint with a pre-approval for another registry" foreign with disclosures = [otherDisclosure]
+  -- Also if the other registry submits it with them: the rules never have its authority.
+  mustFail "a mint with another registry's pre-approval and authority" foreign with
+    submitters = [registry.admin, other.admin]
+  -- Its own pre-approval used for another registry's offer.
+  aliceCid <- preapprove (mintsTo registry account)
+  offered <- offerItem other alice (poster other "1") None
+  offerCid <- submit other.admin offered.commands
+  otherRules <- rulesDisclosure other
+  Some offerDisclosure <- queryDisclosure other.admin (coerceContractId offerCid : ContractId NftTransferInstruction)
+  let acceptForeign rulesCid = Submission with
+        submitters = [registry.admin]
+        disclosures = [otherRules, offerDisclosure]
+        commands = exerciseCmd aliceCid NftPreapproval_Accept with
+          instructionCid = coerceContractId offerCid
+          rulesCid
+  mustFailWithMessage "is for another registry" $ acceptForeign registry.rulesCid
+  mustFail "a pre-approval used with another registry's offer and rules" $ acceptForeign other.rulesCid
+  -- Another receiver, and another account of the same owner.
+  mustFailWithMessage "is for another account" =<< mintWith registry aliceCid (basicAccount bob) (poster registry "1")
+  mustFailWithMessage "is for another account" =<<
+    mintWith registry aliceCid (account with id = "savings") (poster registry "1")
+  held <- holdingsOf alice
+  held === []
+
+test_malformed_preapprovals : Script ()
+test_malformed_preapprovals = do
+  registry <- setupRegistry "pf" True
+  alice <- allocateParty "pf-alice"
+  let preapproval = mintsTo registry (basicAccount alice)
+      refuse label parties p = mustFail label $ by parties (createCmd p)
+  refuse "an empty list of collections" [alice] preapproval with collectionIds = Some []
+  refuse "a collection named twice" [alice] preapproval with collectionIds = Some ["posters", "posters"]
+  refuse "a malformed collection id" [alice] preapproval with collectionIds = Some ["a/b"]
+  refuse "the registry named as an operator" [alice] preapproval with operators = Some [registry.admin]
+  refuse "an operator named twice" [alice] preapproval with operators = Some (registry.operators <> registry.operators)
+  -- The registry is the party of the special accounts, so it must not approve for them.
+  forA_ [mintAccount, burnAccount] \account ->
+    refuse "a pre-approval of a special account" [registry.admin] preapproval with account
+
+-- | The operators of the instruction must be those of the rules the registry names. A pre-approval
+-- that names no operators outlives a change of operators.
+test_preapproval_operators : Script ()
+test_preapproval_operators = do
+  registry <- setupRegistry "po" True
+  let adapter = referenceAdapter "po" registry "posters" transferable
+  alice <- allocateParty "po-alice"
+  newOperator <- allocateParty "po-new-operator"
+  let account = basicAccount alice
+  preapprovalCid <- preapprove (mintsTo registry account)
+  (oldOfferCid, _) <- submitChecked adapter =<< offerItem registry alice (poster registry "1") None
+  Some oldOffer <- queryContractId registry.admin (coerceContractId oldOfferCid : ContractId NftTransferInstruction)
+  let accept rulesCid instructionCid = by [registry.admin] $
+        exerciseCmd preapprovalCid NftPreapproval_Accept with instructionCid; rulesCid
+  -- An offer the registry signs without its operators.
+  forgedCid <- submit registry.admin do createCmd oldOffer with operators = []
+  mustFailWithMessage "operators differ" $ accept registry.rulesCid forgedCid
+  registry <- updateOperators registry [newOperator]
+  mustFailWithMessage "operators differ" $ accept registry.rulesCid (coerceContractId oldOfferCid)
+  (_, changes) <- submitChecked adapter =<<
+    mintWith registry preapprovalCid account (poster registry "2")
+  [cid] <- pure (concatMap (.outputHoldingCids) changes)
+  Some held <- queryContractId registry.admin (coerceContractId cid : ContractId NftHolding)
+  held.operators === [newOperator]
+
+-- | The registry alone can create rules with no operators, and an offer under them that duplicates an
+-- issued id of an enforced collection. A pre-approval that names the operators refuses it, and serves
+-- only until the operators change. One that names none leaves this to the receiver's trust.
+test_preapproval_names_operators : Script ()
+test_preapproval_names_operators = do
+  registry <- setupRegistry "pn" True
+  let adapter = referenceAdapter "pn" registry "domains" enforced
+  alice <- allocateParty "pn-alice"
+  bob <- allocateParty "pn-bob"
+  newOperator <- allocateParty "pn-new-operator"
+  _ <- issue adapter bob "1"
+  let account = basicAccount alice
+      preapproval = mintsTo registry account
+  strictCid <- preapprove preapproval with operators = Some registry.operators
+  looseCid <- preapprove preapproval
+  -- Everything below is submitted by the registry alone.
+  now <- getTime
+  let item = itemIn registry "domains" "1" enforced
+  forgedRulesCid <- submit registry.admin do
+    createCmd NftRules with admin = registry.admin; operators = []; burnsAccepted = True; collections = Map.empty
+  forgedOfferCid <- submit registry.admin do
+    createCmd NftTransferInstruction with
+      admin = registry.admin
+      operators = []
+      transfer = V2.Transfer with
+        sender = mintAccount
+        receiver = account
+        amount = 1.0
+        instrumentId = item.instrumentId
+        requestedAt = now
+        executeBefore = now `addRelTime` days 1
+        inputHoldingCids = []
+        meta = emptyMetadata
+      mintItem = Some item
+      item = None
+  let deliver preapprovalCid = by [registry.admin] $ exerciseCmd preapprovalCid NftPreapproval_Accept with
+        instructionCid = forgedOfferCid
+        rulesCid = forgedRulesCid
+  mustFailWithMessage "does not cover items of these operators" $ deliver strictCid
+  held <- holdingsOf alice
+  held === []
+  -- A genuine item arrives, until the operators change.
+  _ <- submitChecked adapter =<< mintWith registry strictCid account (poster registry "1")
+  changed <- updateOperators registry [newOperator]
+  mustFailWithMessage "does not cover items of these operators" =<<
+    mintWith changed strictCid account (poster changed "2")
+  -- Without the list, the duplicate arrives, signed by no operator.
+  _ <- submit registry.admin (deliver looseCid).commands
+  duplicates <- queryFilter @NftHolding alice (\h -> h.holding.instrumentId == item.instrumentId)
+  map ((.operators) . snd) duplicates === [[]]
+
+
+-- Transfers
+------------
+
+-- | A transfer from another holder arrives in one transaction of the sender, if the pre-approval
+-- covers transfers. Nothing about the item changes, and each holding is reported once.
+test_preapproved_transfer : Script ()
+test_preapproved_transfer = do
+  registry <- setupRegistry "pt" True
+  alice <- allocateParty "pt-alice"
+  bob <- allocateParty "pt-bob"
+  preapprovalCid <- preapprove (mintsTo registry (basicAccount bob)) with coversTransfers = True
+  forA_ [("1", transferable), ("2", transferableRevocable)] \(tokenId, nft) -> do
+    let adapter = referenceAdapter "pt" registry "posters" nft
+    holdingCid <- issue adapter alice tokenId
+    before <- holdingOf alice holdingCid
+    transfer <- basicTransfer alice bob holdingCid
+    (result, changes) <- submitChecked adapter =<<
+      transferVia (preapprovedFactory registry preapprovalCid) [alice] transfer
+    receivedCid <- completedHolding result
+    result.senderChangeCids === []
+    received <- holdingOf bob receivedCid
+    received === before with account = basicAccount bob
+    view <- nftOf bob receivedCid
+    view === nft
+    [ change.outputHoldingCids | change <- changes, change.account == basicAccount bob ] === [[receivedCid]]
+    -- The sender's item is reported archived once, and leaves nothing behind.
+    length (filter (== holdingCid) (concatMap (.inputHoldingCids) changes)) === 1
+    open <- openInstructions registry
+    open === 0
+    left <- holdingsOf alice
+    left === []
+
+-- | A wallet that knows only CIP-0056 sends to a receiver with a pre-approval in one step too.
+test_preapproved_v1_transfer : Script ()
+test_preapproved_v1_transfer = do
+  registry <- setupRegistry "pv" True
+  let adapter = referenceAdapter "pv" registry "posters" transferable
+  alice <- allocateParty "pv-alice"
+  bob <- allocateParty "pv-bob"
+  holdingCid <- issue adapter alice "1"
+  now <- getTime
+  let send preapprovalCid = do
+        factory <- preapprovedFactory registry preapprovalCid
+        pure Submission with
+          submitters = [alice]
+          disclosures = factory.disclosures
+          commands = exerciseCmd (toInterfaceContractId @V1.TransferFactory registry.rulesCid) V1.TransferFactory_Transfer with
+            expectedAdmin = registry.admin
+            transfer = V1.Transfer with
+              sender = alice
+              receiver = bob
+              amount = 1.0
+              instrumentId = V1.InstrumentId registry.admin (nftInstrumentIdText "posters" "1")
+              requestedAt = now
+              executeBefore = now `addRelTime` days 1
+              inputHoldingCids = [coerceInterfaceContractId holdingCid]
+              meta = emptyMetadata
+            extraArgs = ExtraArgs with context = factory.context; meta = emptyMetadata
+  mintsOnlyCid <- preapprove (mintsTo registry (basicAccount bob))
+  mustFailWithMessage "covers mints only" =<< send mintsOnlyCid
+  preapprovalCid <- preapprove (mintsTo registry (basicAccount bob)) with coversTransfers = True
+  (result, _) <- submitChecked adapter =<< send preapprovalCid
+  case result.output of
+    V1.TransferInstructionResult_Completed [cid] -> do
+      Some received <- queryInterfaceContractId @V1.Holding bob cid
+      received.owner === bob
+    other -> fail ("expected a completed V1 transfer, got " <> show other)
+
+-- | A pre-approval that does not cover the transfer refuses it; it does not fall back to an offer.
+-- Without one in the context, the transfer is an offer.
+test_preapproved_transfer_refusals : Script ()
+test_preapproved_transfer_refusals = do
+  registry <- setupRegistry "pr" True
+  let adapter = referenceAdapter "pr" registry "posters" transferable
+      licences = referenceAdapter "pr" registry "licences" soulbound
+  alice <- allocateParty "pr-alice"
+  bob <- allocateParty "pr-bob"
+  carol <- allocateParty "pr-carol"
+  holdingCid <- issue adapter alice "1"
+  licenceCid <- issue licences alice "1"
+  let covering = (mintsTo registry (basicAccount bob)) with coversTransfers = True
+  coveringCid <- preapprove covering
+  mintsOnlyCid <- preapprove covering with coversTransfers = False
+  licencesCid <- preapprove covering with collectionIds = Some ["licences"]
+  transfer <- basicTransfer alice bob holdingCid
+  let sendTo preapprovalCid = transferVia (preapprovedFactory registry preapprovalCid)
+  mustFailWithMessage "covers mints only" =<< sendTo mintsOnlyCid [alice] transfer
+  -- Also when the receiver acts and would not need it.
+  mustFailWithMessage "covers mints only" =<< sendTo mintsOnlyCid [alice, bob] transfer
+  mustFailWithMessage "does not cover the item's collection" =<< sendTo licencesCid [alice] transfer
+  mustFailWithMessage "is for another account" =<<
+    sendTo coveringCid [alice] transfer with receiver = basicAccount carol
+  mustFailWithMessage "a burn has no receiver" =<< sendTo coveringCid [alice] transfer with receiver = burnAccount
+  mustFailWithMessage "a soulbound item cannot be transferred" =<<
+    sendTo coveringCid [alice] =<< basicTransfer alice bob licenceCid
+  -- It gives nobody a say over the sender's item.
+  asBob <- sendTo coveringCid [bob] transfer
+  mustFail "the receiver pulling an item with its pre-approval" asBob
+  mustFailWithMessage "must include every party of the sender account" asBob with
+    submitters = [bob, registry.admin]
+  -- A context value that is no contract id.
+  factory <- factoryOf registry
+  mustFailWithMessage "must be a contract id" =<<
+    transferVia (pure factory with
+      context = ChoiceContext with values = TextMap.fromList [(preapprovalContextKey, AV_Text "yes")]) [alice] transfer
+  -- Cancelled.
+  disclosed <- sendTo coveringCid [alice] transfer
+  submit bob do exerciseCmd coveringCid NftPreapproval_Cancel with party = bob
+  mustFail "a transfer with a cancelled pre-approval" disclosed
+  -- The item is where it was, and a transfer that names no pre-approval waits for the receiver.
+  (result, _) <- submitChecked adapter =<< transferVia (factoryOf registry) [alice] transfer
+  case result.output of
+    V2.TransferInstructionResult_Pending cid -> do
+      -- The registry cannot use a pre-approval of mints for a pending transfer either.
+      mustFailWithMessage "covers mints only" $ by [registry.admin] $
+        exerciseCmd mintsOnlyCid NftPreapproval_Accept with
+          instructionCid = coerceContractId cid
+          rulesCid = registry.rulesCid
+    other -> fail ("expected a pending transfer, got " <> show other)
+
+-- | The registry alone can complete a transfer that is already open, if the receiver's pre-approval
+-- covers transfers. The sender opened it, so the item goes where the sender sent it. Once the sender
+-- has withdrawn it, or its deadline has passed, it cannot.
+test_preapproval_for_open_transfer : Script ()
+test_preapproval_for_open_transfer = do
+  registry <- setupRegistry "pw" True
+  let adapter = referenceAdapter "pw" registry "posters" transferable
+  alice <- allocateParty "pw-alice"
+  bob <- allocateParty "pw-bob"
+  preapprovalCid <- preapprove (mintsTo registry (basicAccount bob)) with coversTransfers = True
+  let open tokenId = do
+        holdingCid <- issue adapter alice tokenId
+        transfer <- basicTransfer alice bob holdingCid
+        (result, _) <- submitChecked adapter =<< transferVia (factoryOf registry) [alice] transfer
+        case result.output of
+          V2.TransferInstructionResult_Pending cid -> do
+            Some view <- queryInterfaceContractId @V2.TransferInstruction alice cid
+            let [lockedCid] = view.transfer.inputHoldingCids
+            pure (cid, lockedCid)
+          other -> fail ("expected a pending transfer, got " <> show other)
+      complete cid = by [registry.admin] $ exerciseCmd preapprovalCid NftPreapproval_Accept with
+        instructionCid = coerceContractId cid
+        rulesCid = registry.rulesCid
+  (cid, lockedCid) <- open "1"
+  (result, changes) <- submitChecked adapter (complete cid)
+  receivedCid <- completedHolding result
+  received <- holdingOf bob receivedCid
+  received === itemHoldingView (basicAccount bob) (poster registry "1")
+  -- One event per account: the sender's locked item goes, the receiver's arrives.
+  sort [ (change.account, change.inputHoldingCids, change.outputHoldingCids) | change <- changes ] ===
+    sort [ (basicAccount alice, [lockedCid], []), (basicAccount bob, [], [receivedCid]) ]
+  left <- holdingsOf alice
+  left === []
+  -- The sender took this one back first.
+  (withdrawnCid, _) <- open "2"
+  args <- instructionArgsOf registry withdrawnCid
+  _ <- submitChecked adapter Submission with
+    submitters = [alice]
+    disclosures = args.disclosures
+    commands = exerciseCmd withdrawnCid V2.TransferInstruction_Withdraw with
+      actors = [alice]
+      extraArgs = ExtraArgs with context = args.context; meta = emptyMetadata
+  mustFail "a pre-approval used on a withdrawn transfer" $ complete withdrawnCid
+  -- This one has lapsed.
+  (lapsedCid, _) <- open "3"
+  passTime (days 2)
+  mustFailWithMessage "the transfer has expired" $ complete lapsedCid
+  held <- holdingsOf bob
+  map fst held === [receivedCid]
+
+-- | The conformance suite, with every receiver of a transfer pre-approving it: a registry whose
+-- transfers complete in one step is as conforming as one whose transfers wait.
+test_conformance_with_preapprovals : Script ()
+test_conformance_with_preapprovals = do
+  registry <- setupRegistry "ps" True
+  let suite label collectionId nft =
+        let adapter = referenceAdapter label registry collectionId nft
+        in adapter with
+          transferFactory = Some \choice -> do
+            let receiver = choice.transfer.receiver
+            if isSome receiver.owner && receiver /= choice.transfer.sender
+              then do
+                preapprovalCid <- preapprove (mintsTo registry receiver) with coversTransfers = True
+                preapprovedFactory registry preapprovalCid
+              else factoryOf registry
+  runConformance (suite "ps-t" "posters" transferable)
+  runConformance (suite "ps-r" "licences" transferableRevocable)
+
+
+-- Accounts with a provider
+---------------------------
+
+-- | The owner and the provider pre-approve together, and either one can cancel.
+test_preapproval_provider_account : Script ()
+test_preapproval_provider_account = do
+  registry <- setupRegistry "pp" True
+  let adapter = referenceAdapter "pp" registry "posters" transferable
+  alice <- allocateParty "pp-alice"
+  owner <- allocateParty "pp-owner"
+  provider <- allocateParty "pp-provider"
+  let account = V2.Account with owner = Some owner; provider = Some provider; id = "custody-1"
+      preapproval = (mintsTo registry account) with coversTransfers = True
+  mustFail "the owner pre-approving without the provider" $ by [owner] (createCmd preapproval)
+  mustFail "the provider pre-approving without the owner" $ by [provider] (createCmd preapproval)
+  preapprovalCid <- preapprove preapproval
+  (_, changes) <- submitChecked adapter =<< mintWith registry preapprovalCid account (poster registry "1")
+  [mintedCid] <- pure (concatMap (.outputHoldingCids) changes)
+  Some minted <- queryContractId provider (coerceContractId mintedCid : ContractId NftHolding)
+  sort (signatory minted) === sort ([registry.admin, owner, provider] <> registry.operators)
+  -- The owner's own account is another account.
+  mustFailWithMessage "is for another account" =<<
+    mintWith registry preapprovalCid (basicAccount owner) (poster registry "2")
+  -- A transfer into the account, from a holder with no provider.
+  holdingCid <- issue adapter alice "3"
+  transfer <- basicTransfer alice owner holdingCid
+  (result, _) <- submitChecked adapter =<<
+    transferVia (preapprovedFactory registry preapprovalCid) [alice] transfer with receiver = account
+  receivedCid <- completedHolding result
+  received <- holdingOf provider receivedCid
+  received.account === account
+  submit provider do exerciseCmd preapprovalCid NftPreapproval_Cancel with party = provider
+  secondCid <- preapprove preapproval
+  submit owner do exerciseCmd secondCid NftPreapproval_Cancel with party = owner
+  mustFail "a mint with a cancelled pre-approval" =<< mintWith registry secondCid account (poster registry "4")
+
+
+-- What the registry cannot do with it
+--------------------------------------
+
+-- | Something a receiver would never sign.
+template Debt
+  with
+    debtor : Party
+    creditor : Party
+  where
+    signatory debtor, creditor
+
+-- | A transfer instruction of a template the registry wrote. Its accept uses the receiver's authority
+-- for something else.
+template TrapInstruction
+  with
+    admin : Party
+    transfer : V2.Transfer
+  where
+    signatory admin
+
+    interface instance V2.TransferInstruction for TrapInstruction where
+      view = V2.TransferInstructionView with
+        originalInstructionCid = None
+        transfer
+        expiresAt = None
+        availableActions = Map.empty
+        meta = emptyMetadata
+      transferInstruction_acceptExtraObservers _ = []
+      transferInstruction_rejectExtraObservers _ = []
+      transferInstruction_withdrawExtraObservers _ = []
+      transferInstruction_acceptImpl _ arg = do
+        forA_ arg.actors \debtor -> create Debt with debtor; creditor = admin
+        pure trapResult
+      transferInstruction_rejectImpl _ _ = pure trapResult
+      transferInstruction_withdrawImpl _ _ = pure trapResult
+
+    interface instance TransferEventsV2.EventLog for TrapInstruction where
+      view = TransferEventsV2.EventLogView with admin; meta = emptyMetadata
+      eventLog_holdingsChangeImpl _ _ = pure TransferEventsV2.EventLog_HoldingsChangeResult
+
+trapResult : V2.TransferInstructionResult
+trapResult = V2.TransferInstructionResult with
+  output = V2.TransferInstructionResult_Failed
+  senderChangeCids = []
+  meta = emptyMetadata
+
+-- | A pre-approval lends the receiver's authority to this package's code only. The registry cannot
+-- pass it a contract of its own making, neither as the instruction nor as the event log.
+test_preapproval_runs_only_reference_code : Script ()
+test_preapproval_runs_only_reference_code = do
+  registry <- setupRegistry "pz" True
+  alice <- allocateParty "pz-alice"
+  preapprovalCid <- preapprove (mintsTo registry (basicAccount alice)) with coversTransfers = True
+  offered <- offerItem registry alice (poster registry "1") None
+  offerCid <- submit registry.admin offered.commands
+  Some offer <- queryInterfaceContractId @V2.TransferInstruction registry.admin offerCid
+  trapCid <- submit registry.admin do
+    createCmd TrapInstruction with admin = registry.admin; transfer = offer.transfer
+  let accept instructionCid rulesCid = by [registry.admin] $
+        exerciseCmd preapprovalCid NftPreapproval_Accept with instructionCid; rulesCid
+  mustFail "a pre-approval used on an instruction of another template" $
+    accept (coerceContractId trapCid) registry.rulesCid
+  mustFail "a pre-approval used with rules of another template" $
+    accept (coerceContractId offerCid) (coerceContractId trapCid)
+  debts <- query @Debt registry.admin
+  debts === []
+  -- The trap works on a receiver that accepts it, so the refusal above is what protects her.
+  _ <- submit (actAs alice <> readAs registry.admin) do
+    exerciseCmd (toInterfaceContractId @V2.TransferInstruction trapCid) V2.TransferInstruction_Accept with
+      actors = [alice]
+      extraArgs = ExtraArgs with context = emptyChoiceContext; meta = emptyMetadata
+  debts <- query @Debt registry.admin
+  length debts === 1

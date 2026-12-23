@@ -29,7 +29,8 @@
       "version": "0.1.0",
       "packageId": "b9f2582a1327a3c7976b0fffbc7f5a31d42761353b42b51c7c5182dbabfb0bf1",
       "darSha256": "9fdf99c69bc4943f4b6b4685f119841cea77fe80566742ddc22b09e24f66454d",
-      "sdkVersion": "3.4.10"
+      "sdkVersion": "3.4.10",
+      "released": true
     },
     {
       "name": "NftProfileReference-v01",
@@ -42,16 +43,18 @@
     {
       "name": "NftProfileReference-v01",
       "version": "0.1.0",
-      "packageId": "39ff501d7b77f2c9ee7128b9567fa6f9c6885a85c79ff6b14e2c57e7aa0d5d7a",
-      "darSha256": "2ade08783c81e5a25b93ff50b4ae0916924bedfbec8eefad6e1cb15e3fdc6f78",
-      "sdkVersion": "3.4.10"
+      "packageId": "c1aa59a6edb5ddb305016d91d938fc8f2d8890caf603c7397c49e39b38240f47",
+      "darSha256": "1ec601b233cf7bb2359b01e93b478481be57c81f9a0c0547a7cc7a7d857939f1",
+      "sdkVersion": "3.4.10",
+      "released": true
     },
     {
       "name": "NftProfileConformance-v01",
       "version": "0.1.0",
       "packageId": "4339e7d068c026eb845ab232962417435ad8713339421aaa244c9abdca7ef84c",
       "darSha256": "0d73e3d0f8a19f2555bb8603ead660a3aa09588e9a08978b34ff07d28080799b",
-      "sdkVersion": "3.4.10"
+      "sdkVersion": "3.4.10",
+      "released": true
     }
   ]
 }

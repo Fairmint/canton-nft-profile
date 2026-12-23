@@ -8,6 +8,7 @@ import {
   REFERENCE_PACKAGE_NAME,
   type Account,
   type NftHolding,
+  type NftPreapproval,
   type NftRules,
   type NftTransferInstruction,
   type NftView,
@@ -119,6 +120,23 @@ export function pendingTransfer(
     operators: [OPERATOR],
     transfer: transferOf(basic(sender), basic(receiver), instrumentId, [lockedHoldingCid]),
     mintItem: null,
+  });
+}
+
+/** A pre-approval of transfers with no other limit, except those given. */
+export function preapproval(
+  contractId: string,
+  owner: string,
+  limits: Partial<NftPreapproval> = {}
+): ActiveContract<NftPreapproval> {
+  return contract('NftPreapproval', contractId, {
+    admin: ADMIN,
+    account: basic(owner),
+    operators: null,
+    collectionIds: null,
+    coversTransfers: true,
+    expiresAt: null,
+    ...limits,
   });
 }
 

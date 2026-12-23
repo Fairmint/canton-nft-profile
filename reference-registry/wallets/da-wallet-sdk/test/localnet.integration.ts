@@ -1,28 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * LocalNet: Digital Asset's `@canton-network/wallet-sdk` (pinned 1.7.0) drives the three Milestone 1 steps against the
- * NFT Profile reference registry, through `src/holder.ts` and nothing else on the holder side:
+ * LocalNet: Digital Asset's `@canton-network/wallet-sdk` drives the Milestone 1 steps (accept a mint offer, move a
+ * transferable item, refuse a soulbound one) against the NFT Profile reference registry, through `src/holder.ts` and
+ * nothing else on the holder side.
  *
- * 1. A holder accepts a mint offer (`token.v2.transfer.pending` and `token.v2.transfer.accept`; and, for comparison,
- *    `token.v1.transfer.accept` on a second offer);
- * 2. A transferable item moves with a V2 transfer: the sender creates it (`token.v2.transfer.create` against a registry
- *    that lists the collection, and the lower-level `TokenStandardService.v2.transfer.createTransfer` against a
- *    private-by-default registry) and the receiver accepts it (`token.v2.transfer.accept`);
- * 3. A soulbound item's transfer is refused: the registry's transfer factory refuses it through both SDK paths, and the
- *    ledger refuses it when the wallet deliberately bypasses the registry by passing another item's factory and context
- *    as `createTransfer`'s `prefetched` argument.
+ * Each holder is its own ledger user on the holder participant (`FAIRMINT_TEST_HOLDER_LEDGER_API_URL`) with `actAs` its
+ * one party only. The registry admin and operator are on the admin participant (`FAIRMINT_TEST_LEDGER_API_URL`); the
+ * wallets reach the registry only over its HTTP URL. Two registry servers run on the same admin: one private by default
+ * and one that lists the test collections.
  *
- * Each holder is its own ledger user on the holder participant (`FAIRMINT_TEST_HOLDER_LEDGER_API_URL`, default
- * LocalNet's app-user participant `http://localhost:2975`) with `actAs` its one party only. The registry admin and
- * operator are on the admin participant (`FAIRMINT_TEST_LEDGER_API_URL`, default `http://localhost:3975`), where the
- * registry servers read the ledger; the wallets reach the registry only over its HTTP URL. Two registry servers run on
- * the same admin: one private by default (no listed collection) and one that lists the test collections.
- *
- * Runs against a running LocalNet in shared-secret mode (`npm run localnet:start` at the repository root) after `npm
- * run build` (or with `FAIRMINT_TEST_DAR` naming a built NftProfileReference-v01 DAR), and skips when a Ledger JSON API
- * does not answer or the DAR is not built. With `DA_WALLET_SDK_REPORT_OUT` set to a file path, it writes what each step
- * did (update ids, interfaces, choices, disclosed templates, refusals) there.
+ * Needs a running LocalNet in shared-secret mode (`npm run localnet:start` at the repository root) and a DAR from `npm
+ * run build` (or `FAIRMINT_TEST_DAR`, naming a built NftProfileReference-v01 DAR); skips without them. With
+ * `DA_WALLET_SDK_REPORT_OUT` set to a file path, it writes what each step did there.
  */
 
 import assert from 'node:assert/strict';
@@ -45,7 +35,7 @@ const ADMIN_USER_ID = process.env.FAIRMINT_TEST_USER_ID ?? 'ledger-api-user';
 const HOLDER_ADMIN_USER_ID = process.env.FAIRMINT_TEST_HOLDER_USER_ID ?? ADMIN_USER_ID;
 const SHARED_SECRET = process.env.FAIRMINT_TEST_SHARED_SECRET ?? 'unsafe';
 const REPO_ROOT = join(import.meta.dirname, '..', '..', '..', '..');
-/** The version `npm run build` builds, read from the package's own daml.yaml so the default follows a bump. */
+/** Read from daml.yaml so the default DAR follows a version bump. */
 function referencePackageVersion(): string {
   const yaml = readFileSync(join(REPO_ROOT, 'NftProfileReference', 'daml.yaml'), 'utf8');
   const version = /^version:\s*([0-9.]+)\s*$/m.exec(yaml)?.[1];
@@ -72,7 +62,7 @@ function sharedSecretJwt(userId: string): string {
   return `${unsigned}.${createHmac('sha256', SHARED_SECRET).update(unsigned).digest('base64url')}`;
 }
 
-/** The test harness's admin access to a participant: uploads, parties, users and the registry's own commands. */
+/** The test harness's admin access to a participant. */
 class Admin {
   readonly url: string;
   readonly userId: string;
@@ -166,7 +156,7 @@ async function eventually<T>(action: () => Promise<T>, timeoutMs = 60_000): Prom
   }
 }
 
-/** The error a call fails with, or a failure when it succeeds. */
+/** The error a call fails with; fails when the call succeeds. */
 async function refusal(action: () => Promise<unknown>): Promise<string> {
   try {
     await action();
@@ -191,7 +181,7 @@ describe(`LocalNet: ${WALLET.name}@${WALLET.version} drives the reference regist
   const servers: ReturnType<typeof createRegistryServer>[] = [];
   let privateUrl = '';
   let listedUrl = '';
-  /** Holder A and B against the private registry, and holder A against the listing one. */
+  /** Alice and Bob against the private registry, and Alice against the listing one. */
   let alice: DaWalletSdkHolder;
   let aliceListed: DaWalletSdkHolder;
   let bob: DaWalletSdkHolder;
@@ -380,7 +370,6 @@ describe(`LocalNet: ${WALLET.name}@${WALLET.version} drives the reference regist
       const notListed = await refusal(() => alice.prepareTransfer(unlisted.instrumentId, bob.party));
       log(`step 2: token.v2.transfer.create against the private registry: ${notListed}`);
 
-      // High-level create against the registry that lists the collection, then the receiver accepts.
       const listed = await minted(aliceListed, 'posters', 'NftMode_Transferable');
       const prepared = await eventually(() => aliceListed.prepareTransfer(listed.instrumentId, bob.party));
       const description = DaWalletSdkHolder.describe(prepared);
@@ -390,7 +379,6 @@ describe(`LocalNet: ${WALLET.name}@${WALLET.version} drives the reference regist
       assert.equal((await bob.holdingsOf(listed.instrumentId)).length, 1, 'the receiver holds the item');
       assert.equal((await alice.holdingsOf(listed.instrumentId, true)).length, 0, 'the sender no longer holds it');
 
-      // Lower-level createTransfer against the private registry, with the admin from /registry/metadata/v1/info.
       const direct = await eventually(() => alice.prepareTransferDirect(unlisted.instrumentId, bob.party));
       const sentDirect = await alice.submit(direct);
       const directCid = await pendingOf(bob, unlisted.instrumentId);
@@ -442,8 +430,8 @@ describe(`LocalNet: ${WALLET.name}@${WALLET.version} drives the reference regist
       });
       const lowLevel = await refusal(() => alice.prepareTransferDirect(soulbound.instrumentId, bob.party));
       assert.ok(lowLevel.includes(SOULBOUND_REFUSAL), lowLevel);
-      // The SDK rejects with the registry's error body and does not expose the HTTP status, so the harness (not the
-      // wallet) asks the transfer factory the same question directly to record the status.
+      // The SDK does not expose the registry's HTTP status, so the harness (not the wallet) asks the transfer factory the
+      // same question directly to record it.
       const now = Date.now();
       const factoryReply = await fetch(`${privateUrl}/registry/transfer-instruction/v2/transfer-factory`, {
         method: 'POST',
@@ -469,8 +457,8 @@ describe(`LocalNet: ${WALLET.name}@${WALLET.version} drives the reference regist
       const factoryBody = await factoryReply.text();
       assert.equal(factoryReply.status, 400, factoryBody);
 
-      // A deliberate bypass of the registry: the factory and context the registry gave for a transferable item, passed
-      // as `prefetched`, so the wallet submits the soulbound transfer anyway. The ledger refuses it on its own.
+      // A deliberate bypass of the registry: the factory and context it gave for a transferable item, passed as
+      // `prefetched`, so that the ledger alone must refuse the soulbound transfer.
       const transferable = await minted(alice, 'posters', 'NftMode_Transferable');
       const context = DaWalletSdkHolder.prefetchedOf(
         await eventually(() => alice.prepareTransferDirect(transferable.instrumentId, bob.party))

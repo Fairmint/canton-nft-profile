@@ -183,7 +183,7 @@ template and checks it belongs to the registry.
 
 | Request                                                | `choiceContextData.values`                                                                                                                          | `disclosedContracts`                                                                                 |
 | ------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| transfer factory (V1, V2)                              | none: the rules contract is the factory and the event log                                                                                           | the rules                                                                                            |
+| transfer factory (V1, V2)                              | none, or `nft-profile-reference/preapproval` when the receiver has pre-approved the transfer; the rules contract is the factory and the event log   | the rules, and the pre-approval that the context names                                               |
 | transfer instruction accept, reject, withdraw (V1, V2) | `nft-profile-reference/rules`: the rules                                                                                                            | the rules, and the locked holding of a pending transfer while it is active (a mint offer locks none) |
 | allocation factory                                     | none                                                                                                                                                | the rules                                                                                            |
 | settlement factory                                     | none: `SettlementFactory_SettleBatch` builds the context, `nft-profile-reference/rules` and `nft-profile-reference/settlement-batch`, on the ledger | the rules, and each allocation's locked holding and allocated item, which the executors do not see   |
@@ -222,9 +222,31 @@ The server always answers with the current one:
 ### Transfer kinds and refusals
 
 The transfer factory reports `transferKind` as the package behaves: `direct` for a burn (when the
-registry accepts burns) and for a V2 transfer whose actors include every party of the receiving
-account, `offer` otherwise. A burn is a transfer to the token standard's burn account (no owner, no
-provider, id `cip-112/burn`).
+registry accepts burns), for a V2 transfer whose actors include every party of the receiving
+account, and for a transfer that the receiver has pre-approved. It is `self` when nobody else has to
+approve a transfer because both accounts have the same owner. Otherwise it is `offer`. A burn is a
+transfer to the token standard's burn account (no owner, no provider, id `cip-112/burn`).
+
+A V1 transfer names only the owners. The ledger reads the rest of an account that is not basic from
+the transfer's metadata (`cip-112/receiver.provider` and `cip-112/receiver.id`, the same for
+`sender`), and so does the server. Its only actor is the sender, so a V1 transfer to another account
+of the same owner, without another provider, is `self`.
+
+**Pre-approvals.** For any other transfer, V1 or V2, the server reads the active `NftPreapproval`
+contracts that name the registry. It uses one for exactly the receiving account that covers
+transfers, the item's collection and its operators, and that is valid for at least another minute.
+If several fit, it uses the one that is valid longest. It names it in the context and discloses it.
+If none fits, or if they cannot all be read in time (see [Limits](#limits)), the answer is an
+`offer`. When a transfer fails because the pre-approval was cancelled or expired in the meantime,
+fetch a fresh factory and try again.
+
+A pre-approved transfer also needs the participant of the receiving account's owner and provider to
+confirm it, which an offer does not. While that participant is down, the transfer fails, and a fresh
+factory names the same pre-approval again. The sender can then send an offer: leave
+`nft-profile-reference/preapproval` out of the context and submit with the same factory. The
+receiver accepts the offer later, or the registry completes it with the pre-approval.
+
+A mint has no route here: the registry submits it, and names the pre-approval itself.
 
 A factory refuses with 400 what the ledger would refuse, where the request and the item show it. The
 ledger still decides everything else, such as the requested times and the actors.
@@ -234,7 +256,8 @@ ledger still decides everything else, such as the requested times and the actors
   locked item, a burn when the rules do not accept burns, a receiver with no owner that is not the
   burn account, a soulbound item (other than a burn) and a self-transfer. An item is locked when its
   lock has no `expiresAt` or one more than a minute ahead; a lock closer to its expiry is left to
-  the ledger, whose clock may differ.
+  the ledger, whose clock may differ. It also refuses a V1 transfer from an account with another
+  provider, because a V1 transfer acts as the sender alone; such an account needs V2.
 - The allocation factory refuses an instrument of another admin, legs that name no item of this
   registry, more than one input, an input that is not an active item of this registry or that no leg
   names, and a soulbound item.
@@ -291,6 +314,16 @@ next one, so load on the ledger does not grow with the number of requests. But a
 one with any well-formed id. Limit the request rate per client at the reverse proxy when the server
 is public.
 
+**Cost of a transfer.** The transfer factory reads every `NftPreapproval` that names the registry,
+unless the transfer is a burn or the receiver acts. Any party on the network can create one, so
+their number is not in your hands. The server stops this read after 5 seconds. When it cannot read
+them all, it logs that and answers with an `offer`, which the receiver can accept as usual. This
+also happens when they exceed the limit of a participant without paging (then raise the limit, as
+above), or when the participant knows only a version of the package before 0.1.0. The Ledger API
+cannot filter contracts by receiver. So if direct delivery must work whatever others create, keep
+your own index of pre-approvals by receiving account, and pass a `LedgerReader` that reads them from
+it.
+
 **Your own index.** A registry with thousands of items passes its own index as
 `RegistryOptions.instruments`, an `InstrumentSource` with two methods:
 
@@ -317,7 +350,8 @@ registry on several synchronizers needs an index that follows reassignments.
 their fields must be those of the reference. Fields the server does not know are ignored. A copy
 that keeps the context key `nft-profile-reference/rules` needs no code change. If you renamed
 `rulesContextKey` in the Daml module, as a fork should, set `RULES_CONTEXT_KEY` in `src/daml.ts` to
-the same text. Otherwise your contracts do not find the rules in the contexts the server returns.
+the same text. Otherwise your contracts do not find the rules in the contexts the server returns. Do
+the same for `preapprovalContextKey` and `PREAPPROVAL_CONTEXT_KEY`.
 
 **Other templates** need changes in these places:
 
@@ -408,11 +442,13 @@ connection, each a ledger user that can act as its one party only, find their in
 the V2 `TransferInstruction` interface and decide them with exactly the context and disclosed
 contracts the server returned: a holder accepts and rejects mint offers and the registry withdraws
 one; a receiver accepts and rejects transfers of a held item, whose locked holding it sees only
-through the disclosure, and the sender withdraws one. With `FAIRMINT_TEST_HOLDER_LEDGER_API_URL` set
-to LocalNet's app-user participant (`http://localhost:2975`) the holders are on a participant that
-does not host the admin. It skips when a Ledger JSON API does not answer or the DAR is not built.
-Authentication defaults to the shared-secret JWT that `npm run localnet` configures; see the file's
-header for the environment variables.
+through the disclosure, and the sender withdraws one. A receiver also pre-approves the registry and
+gets a mint and a transfer without an accept. After it cancels, a transfer is an offer again, and
+the ledger refuses a mint that names the pre-approval. With `FAIRMINT_TEST_HOLDER_LEDGER_API_URL`
+set to LocalNet's app-user participant (`http://localhost:2975`) the holders are on a participant
+that does not host the admin. It skips when a Ledger JSON API does not answer or the DAR is not
+built. Authentication defaults to the shared-secret JWT that `npm run localnet` configures; see the
+file's header for the environment variables.
 
 ## Milestone 1 evidence and the reviewer pack
 
@@ -428,8 +464,8 @@ The evidence run (`runEvidence` in `src/evidence/runner.ts`):
    transfer-instruction interface package (`splice-api-token-transfer-instruction-v2`) it would run
    for the four parties (`/v2/interactive-submission/preferred-packages`), on the rules'
    synchronizer when they exist, since every exercise of the run acts on them. It refuses a
-   reference version older than `REFERENCE_PACKAGE_MIN_VERSION` (`src/daml.ts`; 0.0.2, the first
-   version under `cip-133/`), and an interface package other than exactly the build
+   reference version older than `REFERENCE_PACKAGE_MIN_VERSION` (`src/daml.ts`; 0.1.0, the first
+   version with pre-approvals), and an interface package other than exactly the build
    `TRANSFER_INSTRUCTION_V2_PACKAGE_ID` of `TRANSFER_INSTRUCTION_V2_VERSION`, the one the reference
    package data-depends on: an interface is identified by its package id and cannot be upgraded, so
    the wallets' `TransferInstruction_Accept` and `TransferFactory_Transfer` through another one
@@ -460,10 +496,12 @@ The evidence run (`runEvidence` in `src/evidence/runner.ts`):
 In steps 3 to 5 each holder is a wallet that knows only the registry URL and its own Ledger API
 connection. It finds its instructions and holdings through the V2 `TransferInstruction` and
 `Holding` interfaces, and exercises `TransferInstruction_Accept` and `TransferFactory_Transfer` with
-exactly the choice context and disclosed contracts the registry returned. Its code names no
-reference template, but its submissions are pinned like the rest of the run, to the reference and
-interface package ids and the run's synchronizer, so the evidence does not show which packages a
-wallet's participant would pick on its own.
+exactly the choice context and disclosed contracts the registry returned, with one exception: if
+holder B has pre-approved the registry, holder A leaves the pre-approval out in step 4, so that the
+run still shows an offer and its acceptance. Its code names no reference template, but its
+submissions are pinned like the rest of the run, to the reference and interface package ids and the
+run's synchronizer, so the evidence does not show which packages a wallet's participant would pick
+on its own.
 
 `planEvidence` does step 0 and reads what step 1 would do, without writing: the packages and the
 synchronizer a run would be pinned to (`packages`: the reference package, then the interface

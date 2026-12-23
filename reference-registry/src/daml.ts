@@ -12,10 +12,10 @@
 export const REFERENCE_PACKAGE_NAME = 'NftProfileReference-v01';
 
 /**
- * The oldest version of `REFERENCE_PACKAGE_NAME` this code works with: 0.0.2 is the first whose instrument ids and
- * metadata keys use `PROFILE_NAMESPACE` (`cip-133/`). Raise it when this file starts depending on a newer version.
+ * The oldest version of `REFERENCE_PACKAGE_NAME` this code works with: 0.1.0 is the first with `NftPreapproval` and the
+ * `preapprovalCid` of `NftRules_OfferMint`. Raise it when this file starts depending on a newer version.
  */
-export const REFERENCE_PACKAGE_MIN_VERSION = '0.0.2';
+export const REFERENCE_PACKAGE_MIN_VERSION = '0.1.0';
 
 /** The package of the profile's `Nft` interface (`Nft_PublicFetch`), which a verifier exercises. */
 export const NFT_INTERFACE_PACKAGE_NAME = 'fairmint-placeholder-splice-api-token-non-fungible-v1';
@@ -55,7 +55,7 @@ const REFERENCE_MODULE = 'Nft.Profile.Reference';
 
 /** The templates the server reads, by entity name. */
 export type ReferenceTemplate =
-  'NftRules' | 'NftHolding' | 'NftTransferInstruction' | 'NftAllocation' | 'NftAllocatedItem';
+  'NftRules' | 'NftHolding' | 'NftTransferInstruction' | 'NftPreapproval' | 'NftAllocation' | 'NftAllocatedItem';
 
 /** The Daml package and module that hold the templates. A renamed copy of the reference package has its own. */
 export interface TemplateNames {
@@ -82,6 +82,9 @@ export function isReferenceTemplate(
 /** `rulesContextKey`: the registry's `NftRules`, which the transfer-instruction and allocation choices read. */
 export const RULES_CONTEXT_KEY = 'nft-profile-reference/rules';
 
+/** `preapprovalContextKey`: the receiver's `NftPreapproval`, which the transfer factory uses to complete a transfer. */
+export const PREAPPROVAL_CONTEXT_KEY = 'nft-profile-reference/preapproval';
+
 /**
  * `settlementBatchContextKey`. Only `SettlementFactory_SettleBatch` builds it, on the ledger, so the server never
  * serves it: an `Allocation_Settle` without it is refused.
@@ -106,6 +109,9 @@ export const SOULBOUND_TRANSFER_REFUSAL = 'mode: a soulbound item cannot be tran
 
 /** The id of the token standard's burn account (`burnAccount` in `splice-token-standard-utils`): no owner, no provider. */
 export const BURN_ACCOUNT_ID = 'cip-112/burn';
+
+/** The party V1 names as the owner of an account without one (`specialAccountOwnerStubV1`, same package). */
+export const NO_OWNER_V1 = 'cip-112_no-owner::1220000000000000000000000000000000000000000000000000000000000000abcd';
 
 export type Party = string;
 
@@ -184,6 +190,16 @@ export interface NftTransferInstruction {
   operators: Party[];
   transfer: Transfer;
   mintItem: NftItem | null;
+}
+
+/** A receiver's consent in advance; `null` lists cover everything. Versions before 0.1.0 have no such template. */
+export interface NftPreapproval {
+  admin: Party;
+  account: Account;
+  operators: Party[] | null;
+  collectionIds: string[] | null;
+  coversTransfers: boolean;
+  expiresAt: string | null;
 }
 
 /** The part of `AllocationV2.TransferLegSide` the server reads. */

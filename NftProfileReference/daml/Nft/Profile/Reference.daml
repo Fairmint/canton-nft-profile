@@ -10,13 +10,23 @@
 -- What the ledger enforces, and what it does not:
 --
 -- * Consent and custody are separate rules.
---   - Consent: every item is issued as a mint offer that the receiving
---     account's parties accept (`TransferInstruction_Accept`, V2 or V1), in
---     every configuration. No choice of this package puts an item into an
---     account whose parties did not consent to receive it (by accepting a mint
---     offer or a transfer, acting in a one-step transfer, or allocating the
---     receiving side of a settlement), and every transfer instruction is
---     signed by its sender's parties.
+--   - Consent: every item is issued as a mint offer that is accepted with the
+--     authority of the receiving account's parties
+--     (`TransferInstruction_Accept`, V2 or V1), in every configuration. No
+--     choice of this package puts an item into an account whose parties did
+--     not consent to receive it: by accepting a mint offer or a transfer,
+--     acting in a one-step transfer, allocating the receiving side of a
+--     settlement, or in advance with an `NftPreapproval`. Every transfer
+--     instruction is signed by its sender's parties.
+--   - Consent in advance is opt-in and limited. Only the account's parties can
+--     create an `NftPreapproval`, for one registry, and any one of them can
+--     cancel it. It covers the registry's mints and, if it says so, transfers
+--     from other holders, within its collections and until its expiry. The
+--     usual offer or transfer is then created and accepted in one transaction,
+--     or the registry accepts one that is already open. The registry cannot
+--     create, change or extend it, and a mint or transfer that names one it
+--     does not fit is refused. Unless it names the operators, it also covers
+--     what the registry creates without them.
 --   - Custody follows the item's `revocable` flag, fixed at issuance. A
 --     revocable item (`revocable = Some True`) is signed by the registry and
 --     its operators only, with the account's parties as observers. The
@@ -28,13 +38,15 @@
 --     parties (the owner, and the provider if any): the ledger then refuses
 --     any archive or move of it without their authority, so the registry
 --     cannot revoke, burn or move it.
--- * Without the owner, the registry can do exactly three things to a holding
+-- * Without the owner, the registry can do exactly four things to a holding
 --   through this package's choices:
 --   - revoke it, only if it was issued with `revocable = Some True`
 --     (`NftHolding_Revoke`);
 --   - replace its content while it is unlocked (`NftHolding_UpdateContent`);
 --   - unlock it to its owner once the transfer it is locked for has lapsed
---     (`NftTransferInstruction_Expire`).
+--     (`NftTransferInstruction_Expire`);
+--   - complete the transfer it is locked for, which its owner opened, if the
+--     receiver has pre-approved transfers (`NftPreapproval_Accept`).
 --   Together with every operator that signs the holding now and every operator
 --   that will sign it, the registry can also replace its operators while it is
 --   unlocked (`NftHolding_ReplaceOperators`). All of them authorize each move,
@@ -85,7 +97,8 @@
 --   that only one rules contract exists; creating a second one needs the
 --   operators' signature.
 -- * The rules and every holding need their operators' signatures, so the
---   operators' participants must be available to confirm transactions. An
+--   operators' participants must be available to confirm transactions, and
+--   those of the account's parties when a pre-approval is used. An
 --   operator that leaves for good freezes every item it signed. Replacing it
 --   needs its authority, and its participant confirms the move of every record
 --   and item, so it must stay active until the last one has moved.
@@ -209,6 +222,14 @@ rulesContextKey = "nft-profile-reference/rules"
 -- the allocated items the batch delivers.
 settlementBatchContextKey : Text
 settlementBatchContextKey = "nft-profile-reference/settlement-batch"
+
+-- | The choice-context key under which the registry's off-ledger API passes
+-- the receiver's `NftPreapproval` to the transfer factory (V2 or V1), which
+-- then completes the transfer in one step. A pre-approval that does not cover
+-- the transfer refuses it, so the API names only one that does; without this
+-- key the receiver gets an offer.
+preapprovalContextKey : Text
+preapprovalContextKey = "nft-profile-reference/preapproval"
 
 
 -- Registry rules
@@ -351,6 +372,10 @@ template NftRules
     -- "Identifier privacy"). This choice refuses only an id that contains the
     -- full party id of the receiving account's owner or provider
     -- (`instrumentIdPrivacyProblems`).
+    --
+    -- With a `preapprovalCid`, the offer is accepted in the same transaction, so
+    -- the returned instruction is already archived and the receiver holds the
+    -- item. `NftRules_OfferMints` also returns the new holding.
     nonconsuming choice NftRules_OfferMint : ContractId V2.TransferInstruction
       with
         receiver : V2.Account
@@ -360,10 +385,14 @@ template NftRules
         executeBefore : Time
         reason : Text
           -- ^ Reported as `splice.lfdecentralizedtrust.org/reason`; may be empty.
+        preapprovalCid : Optional (ContractId NftPreapproval)
+          -- ^ The receiver's pre-approval, to issue the item without waiting
+          -- for the receiver to accept. One that does not cover the item
+          -- refuses the mint.
       controller admin
       do
         let collectionId = optional "" fst (parseNftInstrumentIdText item.instrumentId.id)
-        result <- offerMints this [NftMintOffer with receiver; item]
+        result <- offerMints this self [NftMintOffer with receiver; item; preapprovalCid]
           (TextMap.fromList [ (collectionId, cid) | Some cid <- [collectionCid] ])
           requestedAt executeBefore reason
         case result.instructionCids of
@@ -388,7 +417,7 @@ template NftRules
           -- ^ Reported for every item as
           -- `splice.lfdecentralizedtrust.org/reason`; may be empty.
       controller admin
-      do offerMints this offers collectionCids requestedAt executeBefore reason
+      do offerMints this self offers collectionCids requestedAt executeBefore reason
 
 
 data NftRules_DeclareCollectionResult = NftRules_DeclareCollectionResult with
@@ -414,14 +443,20 @@ data NftRules_DeclareCollectionsResult = NftRules_DeclareCollectionsResult with
 data NftMintOffer = NftMintOffer with
     receiver : V2.Account
     item : NftItem
+    preapprovalCid : Optional (ContractId NftPreapproval)
+      -- ^ As in `NftRules_OfferMint`. Several offers may name the same one.
   deriving (Eq, Show)
 
 data NftRules_OfferMintsResult = NftRules_OfferMintsResult with
     instructionCids : [ContractId V2.TransferInstruction]
-      -- ^ The mint offers, in the order of `offers`.
+      -- ^ The mint offers, in the order of `offers`. One with a pre-approval is
+      -- already accepted, and so archived.
     collectionCids : TextMap.TextMap (ContractId NftCollection)
       -- ^ By collection id, the new record of each enforced collection of the
       -- batch. The next batch names these.
+    holdingCids : Optional (TextMap.TextMap (ContractId V2.Holding))
+      -- ^ By `instrumentId.id`, the holding of each item whose offer a
+      -- pre-approval accepted; `None` if there is none.
   deriving (Eq, Show)
 
 -- | Declare collections in rules the caller has archived.
@@ -457,11 +492,11 @@ createCollectionRecords admin operators collections =
       pure (collectionId, collectionCid)
 
 -- | Check and create the mint offers of `NftRules_OfferMint` and
--- `NftRules_OfferMints`.
+-- `NftRules_OfferMints`, and accept those with a pre-approval.
 offerMints
-  : NftRules -> [NftMintOffer] -> TextMap.TextMap (ContractId NftCollection) -> Time -> Time -> Text
+  : NftRules -> ContractId NftRules -> [NftMintOffer] -> TextMap.TextMap (ContractId NftCollection) -> Time -> Time -> Text
   -> Update NftRules_OfferMintsResult
-offerMints rules offers suppliedCids requestedAt executeBefore reason = do
+offerMints rules rulesCid offers suppliedCids requestedAt executeBefore reason = do
   let admin = rules.admin
       operators = rules.operators
   require "offers: must be non-empty" (not (null offers))
@@ -500,8 +535,8 @@ offerMints rules offers suppliedCids requestedAt executeBefore reason = do
           && record.collectionId == collectionId )
     newCid <- exercise cid NftCollection_ReserveAll with instrumentIds
     pure (collectionId, newCid)
-  instructionCids <- forA offers \offer ->
-    toInterfaceContractId <$> create NftTransferInstruction with
+  results <- forA offers \offer -> do
+    instructionCid <- create NftTransferInstruction with
       admin
       operators
       transfer = V2.Transfer with
@@ -515,9 +550,18 @@ offerMints rules offers suppliedCids requestedAt executeBefore reason = do
         meta = reasonToMeta reason emptyMetadata
       mintItem = Some offer.item
       item = None
+    minted <- case offer.preapprovalCid of
+      None -> pure []
+      Some preapprovalCid -> do
+        accepted <- exercise preapprovalCid NftPreapproval_Accept with instructionCid; rulesCid
+        pure [ (offer.item.instrumentId.id, holdingCid)
+             | V2.TransferInstructionResult_Completed [holdingCid] <- [accepted.output] ]
+    pure (toInterfaceContractId instructionCid, minted)
+  let holdings = concatMap snd results
   pure NftRules_OfferMintsResult with
-    instructionCids
+    instructionCids = map fst results
     collectionCids = TextMap.fromList collectionCids
+    holdingCids = if null holdings then None else Some (TextMap.fromList holdings)
 
 
 -- Setting up a registry
@@ -1029,8 +1073,9 @@ data NftPending
 ------------------------
 
 -- | A pending transfer of an item, or a mint offer. A transfer holds the
--- sender's item locked until the receiver accepts or rejects, the sender
--- withdraws, or the registry expires it after its deadline.
+-- sender's item locked until the receiver accepts (in person, or in advance
+-- with an `NftPreapproval`) or rejects, the sender withdraws, or the registry
+-- expires it after its deadline.
 template NftTransferInstruction
   with
     admin : Party
@@ -1114,6 +1159,115 @@ template NftTransferInstruction
         returnToSender this (registryEventLog admin rulesCid) "transfer expired"
 
 
+-- Pre-approval
+---------------
+
+-- | A receiver's consent in advance: this registry may put items into this
+-- account without an accept step. The token standard leaves the contract to the
+-- registry; its off-ledger API then answers a transfer request with
+-- `transferKind` "direct" instead of "offer". The account's parties create it
+-- with one create command and are its only signatories, so the registry cannot
+-- create, change or extend one. To change it, cancel it and create another.
+--
+-- What it covers is any item of the collections it names, soulbound or
+-- revocable ones too. A receiver that wants to look at each item first does not
+-- create one. It should name the `operators` it trusts: a receiver that accepts
+-- an offer itself can check who signed it, and this field replaces that check.
+--
+-- It does not name the rules contract, so it also outlives new collections and
+-- settings.
+template NftPreapproval
+  with
+    admin : Party
+      -- ^ The registry that may use it.
+    account : V2.Account
+      -- ^ The receiving account: exactly this one, not the owner's others.
+    operators : Optional [Party]
+      -- ^ Exactly the operators whose items it covers, in any order. Such an
+      -- item needs their signatures, so it came through the registry's rules.
+      -- After a change of operators the receiver creates a new pre-approval.
+      -- `None`: any operators, or none. It then outlives a change of operators,
+      -- but the registry alone can also use it to deliver an item that no
+      -- operator signed, whose collection and uniqueness nobody checked.
+    collectionIds : Optional [Text]
+      -- ^ The collections it covers. `None`: every collection of the registry,
+      -- also those declared later.
+    coversTransfers : Bool
+      -- ^ Whether it also covers transfers from other holders. It always covers
+      -- mints.
+    expiresAt : Optional Time
+      -- ^ From this time on it is of no use. `None`: until it is cancelled.
+  where
+    signatory accountParties admin account
+    observer admin
+    -- An account without an owner has the registry as its party, which would
+    -- then approve in its own name.
+    ensure
+      isRegularAccount account
+        && optional True (null . registryPartiesProblems admin) operators
+        && optional True
+             (\ids -> not (null ids) && unique ids && all (null . collectionIdProblems) ids)
+             collectionIds
+
+    -- | Accept a mint offer or a pending transfer to this account in the
+    -- receiver's name. The rules exercise it for an offer they have just
+    -- created. The registry may also exercise it directly for one that was
+    -- already open.
+    --
+    -- It runs with the receiver's authority, and its caller chooses the
+    -- contracts. So both are fetched as templates of this package, which fails
+    -- for any other template, before anything is exercised: the accept is always
+    -- this package's `acceptImpl`, never code the registry supplies.
+    nonconsuming choice NftPreapproval_Accept : V2.TransferInstructionResult
+      with
+        instructionCid : ContractId NftTransferInstruction
+        rulesCid : ContractId NftRules
+          -- ^ The registry's rules, as the event log.
+      controller admin
+      do
+        rules <- fetch rulesCid
+        instruction <- fetch instructionCid
+        let t = instruction.transfer
+        forA_ expiresAt $ require "preapproval: has expired" <=< isLedgerTimeLT
+        require "preapproval: is for another registry"
+          (rules.admin == admin && instruction.admin == admin && t.instrumentId.admin == admin)
+        -- Consistency only: the registry alone can create rules and an offer that
+        -- both name no operators. Only the receiver's own list refuses those.
+        require "preapproval: the instruction's operators differ from those of the rules"
+          (sort instruction.operators == sort rules.operators)
+        forA_ operators \expected ->
+          require "preapproval: does not cover items of these operators"
+            (sort instruction.operators == sort expected)
+        require "preapproval: is for another account" (t.receiver == account)
+        require "preapproval: covers one whole item, as amount 1.0" (t.amount == 1.0)
+        require "preapproval: covers mints only, not transfers" (coversTransfers || isSome instruction.mintItem)
+        forA_ collectionIds \covered ->
+          require "preapproval: does not cover the item's collection"
+            (optional False ((`elem` covered) . fst) (parseNftInstrumentIdText t.instrumentId.id))
+        exercise (toInterfaceContractId @V2.TransferInstruction instructionCid) V2.TransferInstruction_Accept with
+          actors = accountParties admin account
+          extraArgs = ExtraArgs with
+            context = ChoiceContext with
+              values = TextMap.fromList [(rulesContextKey, AV_ContractId (toAnyContractId rulesCid))]
+            meta = emptyMetadata
+
+    -- | End the pre-approval, at any time, as any one of the account's parties.
+    -- Items already received stay.
+    choice NftPreapproval_Cancel : ()
+      with
+        party : Party
+      controller party
+      do require "party: is not a party of the account" (party `elem` accountParties admin account)
+
+-- | The receiver's pre-approval, if the transfer's context names one.
+preapprovalFromContext : ExtraArgs -> Update (Optional (ContractId NftPreapproval))
+preapprovalFromContext extraArgs =
+  case TextMap.lookup preapprovalContextKey extraArgs.context.values of
+    None -> pure None
+    Some (AV_ContractId anyCid) -> pure (Some (fromAnyContractId anyCid))
+    Some _ -> abort ("extraArgs.context: " <> preapprovalContextKey <> " must be a contract id")
+
+
 -- Transfer factory
 -------------------
 
@@ -1121,8 +1275,10 @@ template NftTransferInstruction
 -- holding and `amount = 1.0`. A transfer to the burn account burns the item if
 -- the registry accepts burns. A transfer to a regular account requires a
 -- transferable item; it completes at once if the actors include the
--- receiver's parties, and otherwise locks the item and returns a pending
--- `NftTransferInstruction`.
+-- receiver's parties, and otherwise locks the item and creates a pending
+-- `NftTransferInstruction`. If the context names the receiver's
+-- `NftPreapproval` (`preapprovalContextKey`), that instruction is accepted at
+-- once and the transfer is complete.
 transferImpl
   : NftRules -> ContractId V2.TransferFactory -> V2.TransferFactory_Transfer
   -> Update V2.TransferInstructionResult
@@ -1149,9 +1305,11 @@ transferImpl rules self arg = do
   require "transfer.inputHoldingCids: the holding's operators differ from the registry's"
     (sort item.operators == sort rules.operators)
   require "actors: must include every party of the sender account" (all (`elem` arg.actors) senderParties)
+  preapproval <- preapprovalFromContext arg.extraArgs
   if t.receiver == burnAccount
     then do
       require "transfer.receiver: this registry does not accept burns" rules.burnsAccepted
+      require "preapproval: a burn has no receiver to pre-approve it" (isNone preapproval)
       require "actors: a burn is authorized by the sender account's parties only"
         (all (`elem` senderParties) arg.actors)
       archive holdingCid
@@ -1170,7 +1328,9 @@ transferImpl rules self arg = do
       require "actors: may only include parties of the sender and receiver accounts"
         (all (`elem` (senderParties <> receiverParties)) arg.actors)
       archive holdingCid
-      if all (`elem` arg.actors) receiverParties
+      -- A pre-approval that is named is always used, so one that does not cover
+      -- the transfer refuses it, whoever acts.
+      if isNone preapproval && all (`elem` arg.actors) receiverParties
         then do
           -- Every party of both accounts authorized: complete in one step.
           receiverCid <- create item with holding = movedTo t.receiver item.holding
@@ -1190,11 +1350,15 @@ transferImpl rules self arg = do
             transfer = t with inputHoldingCids = [toInterfaceContractId lockedCid]
             mintItem = None
             item = Some (itemOf item)
-          pure V2.TransferInstructionResult with
-            output = V2.TransferInstructionResult_Pending with
-              transferInstructionCid = toInterfaceContractId instructionCid
-            senderChangeCids = []
-            meta = emptyMetadata
+          case preapproval of
+            Some preapprovalCid -> exercise preapprovalCid NftPreapproval_Accept with
+              instructionCid
+              rulesCid = fromInterfaceContractId @NftRules self
+            None -> pure V2.TransferInstructionResult with
+              output = V2.TransferInstructionResult_Pending with
+                transferInstructionCid = toInterfaceContractId instructionCid
+              senderChangeCids = []
+              meta = emptyMetadata
 
 
 -- Transfer instruction choices

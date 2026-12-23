@@ -24,22 +24,22 @@ document and check one package id. Users of a fork or of your own templates must
 
 ## What the reference can do without a fork
 
-| Need                                                            | How                                                                                                                                                                                                                                                                                         |
-| --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Your own attributes, such as a seat or a rarity                 | **Supported.** Metadata keys under your own DNS prefix, such as `example.com/seat`                                                                                                                                                                                                          |
-| Sale against payment, by the issuer or an owner                 | **Supported.** Token-standard allocations. See [issuing.md](issuing.md#sell-an-item)                                                                                                                                                                                                        |
-| Sale of a bundle                                                | **Supported.** One allocation per item sent, all settled in one batch                                                                                                                                                                                                                       |
-| Airdrop                                                         | **Supported.** A mint offer to each receiver, who must accept it                                                                                                                                                                                                                            |
-| An offer that stays open for long                               | **Supported.** `executeBefore` is required but has no upper limit. The registry can withdraw a mint offer                                                                                                                                                                                   |
-| A claim: whoever qualifies gets an item                         | **Recipe.** Your own template, signed by the registry, with a choice that the claimer controls and that exercises `NftRules_OfferMint`. The claimer still accepts                                                                                                                           |
-| Items that arrive without a click                               | **Recipe.** The receiver signs a contract of yours that lets the registry act for it, with a choice that exercises `TransferInstruction_Accept`. Check there that the instruction and its item are your registry's: an accept runs the instruction's own code with the receiver's authority |
-| Collection name, artwork or size                                | **Recipe.** Your own contract or web document. CIP-0133 leaves collection metadata out of scope                                                                                                                                                                                             |
-| Royalties                                                       | **Not enforceable.** A venue can add a royalty payment to a settlement, but an owner can also transfer an item without payment                                                                                                                                                              |
-| Content that can never change                                   | **Fork.** The reference lets the registry replace the content of an unlocked item, as the CIP permits. The CIP defines no key that would tell a wallet that content is final                                                                                                                |
-| Burns allowed in one collection and refused in another          | **Fork**, or a second registry party. `burnsAccepted` applies to the whole registry                                                                                                                                                                                                         |
-| A lock held by another party, for rental or collateral          | **Fork.** The registry holds every lock. For some cases a committed allocation without a deadline is enough: only its executors can end it                                                                                                                                                  |
-| Sale of a new soulbound item against payment in one transaction | **Fork.** The reference allocates only transferable items that already exist                                                                                                                                                                                                                |
-| Venues that know only CIP-0056 (V1) allocations                 | **Fork.** The reference supports V1 holdings and transfers, but only V2 allocations                                                                                                                                                                                                         |
+| Need                                                            | How                                                                                                                                                                                                                                         |
+| --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Your own attributes, such as a seat or a rarity                 | **Supported.** Metadata keys under your own DNS prefix, such as `example.com/seat`                                                                                                                                                          |
+| Sale against payment, by the issuer or an owner                 | **Supported.** Token-standard allocations. See [issuing.md](issuing.md#sell-an-item)                                                                                                                                                        |
+| Sale of a bundle                                                | **Supported.** One allocation per item sent, all settled in one batch                                                                                                                                                                       |
+| Airdrop                                                         | **Supported.** A mint offer to each receiver, who accepts it or has pre-approved the registry. See [issuing.md](issuing.md#pre-approval)                                                                                                    |
+| An offer that stays open for long                               | **Supported.** `executeBefore` is required but has no upper limit. The registry can withdraw a mint offer                                                                                                                                   |
+| A claim: whoever qualifies gets an item                         | **Recipe.** Your own template, signed by the registry, with a choice that the claimer controls and that exercises `NftRules_OfferMint`. The claimer still accepts, or pre-approves                                                          |
+| Items that arrive without a click                               | **Supported.** `NftPreapproval`, see [issuing.md](issuing.md#pre-approval). If you write your own, fetch the instruction as your own template before you accept it: an accept runs the instruction's own code with the receiver's authority |
+| Collection name, artwork or size                                | **Recipe.** Your own contract or web document. CIP-0133 leaves collection metadata out of scope                                                                                                                                             |
+| Royalties                                                       | **Not enforceable.** A venue can add a royalty payment to a settlement, but an owner can also transfer an item without payment                                                                                                              |
+| Content that can never change                                   | **Fork.** The reference lets the registry replace the content of an unlocked item, as the CIP permits. The CIP defines no key that would tell a wallet that content is final                                                                |
+| Burns allowed in one collection and refused in another          | **Fork**, or a second registry party. `burnsAccepted` applies to the whole registry                                                                                                                                                         |
+| A lock held by another party, for rental or collateral          | **Fork.** The registry holds every lock. For some cases a committed allocation without a deadline is enough: only its executors can end it                                                                                                  |
+| Sale of a new soulbound item against payment in one transaction | **Fork.** The reference allocates only transferable items that already exist                                                                                                                                                                |
+| Venues that know only CIP-0056 (V1) allocations                 | **Fork.** The reference supports V1 holdings and transfers, but only V2 allocations                                                                                                                                                         |
 
 A recipe is code that you write and review. This repository has no example of one.
 
@@ -52,9 +52,10 @@ A recipe is code that you write and review. This repository has no example of on
    new module name in the imports under `Test/` and `examples/`. If you rename the directory, change
    `multi-package.yaml` too.
 2. **Rename the keys** that start with `nft-profile-reference/` (`rulesContextKey`,
-   `settlementBatchContextKey`, `instructionModeKey`, `instructionRevocableKey`). They belong to the
-   reference. `grep -rn 'nft-profile-reference/' Test reference-registry` finds the tests and the
-   server code that spell them out.
+   `preapprovalContextKey`, `settlementBatchContextKey`, `instructionModeKey`,
+   `instructionRevocableKey`). They belong to the reference.
+   `grep -rn 'nft-profile-reference/' Test reference-registry` finds the tests and the server code
+   that spell them out.
 3. **Keep the interface package and `NftProfileUtils` as DAR dependencies.** Do not copy the `Nft`
    interface into your package: it would get another package id, and wallets would not find your
    items.
@@ -64,7 +65,8 @@ A recipe is code that you write and review. This repository has no example of on
    `Test/daml/NftConformance/TestReference.daml` is a complete adapter. With the new import it
    drives your package.
 6. **Run the server.** Set `REGISTRY_PACKAGE_NAME` and `REGISTRY_MODULE_NAME`, and change
-   `RULES_CONTEXT_KEY` in `reference-registry/src/daml.ts` to your new `rulesContextKey`. See
+   `RULES_CONTEXT_KEY` and `PREAPPROVAL_CONTEXT_KEY` in `reference-registry/src/daml.ts` to your new
+   `rulesContextKey` and `preapprovalContextKey`. See
    [Serve your own templates](../reference-registry/README.md#serve-your-own-templates).
 
 ## Write your own templates
@@ -246,6 +248,15 @@ Each check passes, fails, warns or is skipped:
   still be sound: a copied, lost or altered item, or wrong events, is a failure.
 - **Skipped:** the adapter says that you do not have this part. Read these lines. A check that is
   skipped by mistake proves nothing.
+
+A report without failures is not proof of a correct implementation. The module header of
+`Conformance.daml` lists what the suite does not cover. Version 0.1.0 also has two gaps in its burn
+checks, so test these yourself if you accept burns:
+
+- It sends no invalid burn from the owner. Check that you refuse to burn a locked item, a part of an
+  item, and an item after `executeBefore`.
+- It tries a burn by a stranger, but not by the registry. Check that the registry alone cannot burn
+  a holder's item through the transfer factory, unless the item says `revocable = Some True`.
 
 `dpm test` prints nothing for a test that passes. To see the lines, run the script itself. For the
 cards, 6 checks pass and 30 are skipped:

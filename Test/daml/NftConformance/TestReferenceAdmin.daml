@@ -231,7 +231,7 @@ test_offer_mints = do
   domainsCid <- currentCollection registry "domains"
   namesCid <- currentCollection registry "names"
   let offer receiver collectionId tokenId nft =
-        NftMintOffer (basicAccount receiver) (itemIn registry collectionId tokenId nft)
+        NftMintOffer (basicAccount receiver) (itemIn registry collectionId tokenId nft) None
       offers =
         [ offer alice "domains" "1" enforced
         , offer bob "posters" "1" transferable
@@ -273,7 +273,7 @@ test_offer_mints_refusals = do
   bob <- allocateParty "ae-bob"
   domainsCid <- currentCollection registry "domains"
   namesCid <- currentCollection registry "names"
-  let to receiver = NftMintOffer (basicAccount receiver)
+  let to receiver item = NftMintOffer (basicAccount receiver) item None
       poster = to alice (itemIn registry "posters" "1" transferable)
       domain tokenId = to alice (itemIn registry "domains" tokenId enforced)
       refuse message offers records = mustFailWithMessage message =<< offerBatch registry offers records
@@ -324,9 +324,9 @@ test_party_id_in_instrument_id = do
       custody = V2.Account with owner = Some alice; provider = Some custodian; id = "vault"
   mustFailWithMessage "party id of the account's owner" =<< offerItem registry alice (named alice) None
   mustFailWithMessage "party id of the account's owner" =<<
-    offerBatch registry [NftMintOffer (basicAccount alice) (named alice)] []
+    offerBatch registry [NftMintOffer (basicAccount alice) (named alice) None] []
   mustFailWithMessage "party id of the account's provider" =<<
-    offerBatch registry [NftMintOffer custody (named custodian)] []
+    offerBatch registry [NftMintOffer custody (named custodian) None] []
   instrumentIdPrivacyProblems (basicAccount alice) (named bob).instrumentId.id === []
   (offerCid, _) <- submitChecked adapter =<< offerItem registry alice (named bob) None
   holdingCid <- acceptVia adapter alice offerCid
@@ -580,7 +580,7 @@ test_replace_collection_operators = do
   _ <- issue adapter alice "2"
   currentCid <- currentCollection registry "domains"
   _ <- submitChecked adapter =<< offerBatch registry
-    [ NftMintOffer (basicAccount alice) (itemIn registry "domains" tokenId enforced) | tokenId <- ["3", "4"] ]
+    [ NftMintOffer (basicAccount alice) (itemIn registry "domains" tokenId enforced) None | tokenId <- ["3", "4"] ]
     [("domains", currentCid)]
   runConformance (referenceAdapter "ac-suite" registry "domains" enforced)
   -- A record moves only to rules that declare its collection as enforced.

@@ -72,6 +72,7 @@ quickstart = do
     requestedAt = now
     executeBefore = tomorrow
     reason = "Launch"
+    preapprovalCid = None
 
   -- 4. Alice accepts. Her wallet needs two things from the registry's off-ledger
   -- API: the choice context, which names the rules, and the rules contract as a
@@ -167,8 +168,8 @@ quickstart = do
           supersedes = None
   batch <- submit gallery $ exerciseCmd newRulesCid NftRules_OfferMints with
     offers =
-      [ NftMintOffer (basicAccount alice) (badge 1)
-      , NftMintOffer (basicAccount bob) (badge 2) ]
+      [ NftMintOffer (basicAccount alice) (badge 1) None
+      , NftMintOffer (basicAccount bob) (badge 2) None ]
     collectionCids = declared.collectionCids
     requestedAt = now
     executeBefore = tomorrow

@@ -24,6 +24,7 @@ registry's signature. It has no dependencies.
 - [Show an item](#show-an-item)
 - [Find and show an offer](#find-and-show-an-offer)
 - [Accept, reject or withdraw](#accept-reject-or-withdraw)
+- [Pre-approve a registry](#pre-approve-a-registry)
 - [Transfer an item](#transfer-an-item)
 - [Burn an item](#burn-an-item)
 - [Pay for an item](#pay-for-an-item)
@@ -332,6 +333,67 @@ A wallet that signs outside the participant sends the same commands to
 deadline in the transfer, not only near the time of preparation. The network has limits of its own,
 and a prepared transaction fails once a contract that it uses is archived.
 
+## Pre-approve a registry
+
+A user can agree in advance that a registry's items arrive without an accept step. The token
+standard leaves this contract to each registry. The reference has `NftPreapproval`:
+
+```json
+{
+  "CreateCommand": {
+    "templateId": "#NftProfileReference-v01:Nft.Profile.Reference:NftPreapproval",
+    "createArguments": {
+      "admin": "<gallery>",
+      "account": { "owner": "<alice>", "provider": null, "id": "" },
+      "operators": ["<operator>"],
+      "collectionIds": ["posters"],
+      "coversTransfers": false,
+      "expiresAt": null
+    }
+  }
+}
+```
+
+Submit it as the account's owner, and its provider if it has one.
+[issuing.md](issuing.md#pre-approval) explains the fields.
+
+**Check the package.** Use this template only for a registry whose items come from
+`NftProfileReference-v01`; for any other registry it has no effect. The user's participant needs
+version 0.1.0 or later. Check the package before the user signs. Once the pre-approval is created it
+is too late: the registry can already use it. `#NftProfileReference-v01` alone lets the participant
+choose the version, so:
+
+- put the package id from the [README](../README.md#packages-and-package-ids) in the submission's
+  `packageIdSelectionPreference`, which also applies to `prepare`
+- if the user signs outside the participant, require that the prepared transaction creates the
+  pre-approval from that package id.
+
+If a registry has its own pre-approval template, review its code first: it runs with the user's
+authority.
+
+List the user's pre-approvals with a filter on this template, so that the user can end one. To end
+it, exercise `NftPreapproval_Cancel` with `party` set to the user. Neither step needs the registry's
+server. Items that have arrived stay.
+
+The user sees no offer for these items, so the checks that a wallet makes before it accepts move to
+this step:
+
+- **Name the operators.** Set `operators` to the ones the user trusts, from a source other than the
+  registry's server. With `null`, the registry alone can deliver an item that no operator signed,
+  even a copy of an id that it has already issued.
+- **Say what the user agrees to:** any item of the named collections, soulbound and revocable ones
+  too. With `collectionIds` set to `null`, that is every collection, also later ones. Say whether it
+  covers transfers from other holders (`coversTransfers`), and when it ends (`expiresAt`).
+- **Show the open offers first.** The registry can also use it to accept an offer that is already
+  open, and an open transfer if it covers transfers. Let the user reject the unwanted ones before.
+- **Say who sees it:** the registry. When it is used, also the registry's operators and the sender.
+- **Check the signatories** of each item that arrives, as of any other item (see
+  [Safety checks](#safety-checks)).
+- **Ask again after the registry changes its operators**, if the pre-approval names operators. The
+  old one then fits no new item: a transfer becomes an offer, and the ledger refuses a mint that
+  still names it. The registry must send an offer instead. One with `operators` set to `null` goes
+  on working.
+
 ## Transfer an item
 
 Build the transfer. `inputHoldingCids` names exactly one holding, and the amount is `1.0`.
@@ -367,7 +429,9 @@ POST /registry/transfer-instruction/v2/transfer-factory
 
 The answer holds `factoryId`, `transferKind` and `choiceContext`, which has the same two fields as
 above. `transferKind` tells the user what will happen: `offer` means that the receiver must accept,
-`direct` that the transfer completes at once. Submit it:
+`direct` that the transfer completes at once, for example because the receiver has
+[pre-approved](#pre-approve-a-registry) it, and `self` that it completes at once between two
+accounts of the same owner. Submit it:
 
 ```http
 POST /v2/commands/submit-and-wait-for-transaction
@@ -395,6 +459,11 @@ POST /v2/commands/submit-and-wait-for-transaction
   }
 }
 ```
+
+A `direct` transfer to a pre-approved receiver also needs the participant of that receiver to
+confirm. If it is down, the transfer fails, and a new factory says `direct` again. To send an offer
+instead, leave `nft-profile-reference/preapproval` out of the context's `values` and submit with the
+same factory.
 
 After an `offer` the item is still the sender's, as a new, locked holding with a new contract id.
 The receiver finds the instruction and accepts it as above. Follow an item by its instrument id: its

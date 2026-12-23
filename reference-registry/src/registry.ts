@@ -3,6 +3,8 @@
 import {
   BURN_ACCOUNT_ID,
   NFT_NAME_KEY,
+  NO_OWNER_V1,
+  PREAPPROVAL_CONTEXT_KEY,
   REFERENCE_NAMES,
   RULES_CONTEXT_KEY,
   accountParties,
@@ -16,13 +18,14 @@ import {
   type NftAllocation,
   type NftHolding,
   type NftItem,
+  type NftPreapproval,
   type NftRules,
   type NftTransferInstruction,
   type Party,
   type ReferenceTemplate,
   type TemplateNames,
 } from './daml.ts';
-import type { ActiveContract, ActiveContractsOptions, LedgerReader } from './ledger.ts';
+import { LedgerError, type ActiveContract, type ActiveContractsOptions, type LedgerReader } from './ledger.ts';
 
 /** The token-standard APIs and the minor version of each that the reference package speaks. */
 export type SupportedApis = Record<string, number>;
@@ -172,9 +175,16 @@ export interface RegistryOptions {
 
 /**
  * How far a lock's expiry must lie ahead of this server's clock for the server to refuse the locked item. Closer than
- * this the ledger decides, because its clock may already be past the expiry.
+ * this the ledger decides, because its clock may already be past the expiry. A pre-approval this close to its expiry is
+ * not used, because the transfer would be refused after it.
  */
 const CLOCK_SKEW_MS = 60_000;
+
+/**
+ * How long one transfer request reads pre-approvals. Anybody can create one that names this registry, and the caller is
+ * not authenticated, so the read needs a bound. After it the answer is an offer.
+ */
+const PREAPPROVALS_READ_MS = 5_000;
 
 /** The most allocations a settlement request, and the most items an allocation request, may name. */
 export const MAX_REQUEST_ENTRIES = 100;
@@ -317,12 +327,13 @@ export class Registry {
   // Transfer factory (transfer-instruction-v1 and v2)
 
   /**
-   * `TransferFactory_Transfer` needs no context: the rules contract is the factory and the event log. The rules are
-   * disclosed because the sender does not see them. The transfer kind follows the reference's `transferImpl`: a burn
-   * and a transfer whose actors include every party of the receiving account complete at once; any other transfer is an
-   * offer. What `transferImpl` would refuse is refused here where the request and the item show it: another instrument
-   * or sender than the item's, a locked item, a burn the rules do not accept, a special receiving account other than
-   * the burn account, a self-transfer and a transfer of a soulbound item.
+   * The rules contract is the factory and the event log, and is disclosed because the sender does not see it. The
+   * transfer kind follows the reference's `transferImpl`: a burn and a transfer whose actors include every party of the
+   * receiving account complete at once, with no context. So does a transfer to a receiver whose pre-approval covers it,
+   * which the context names and the answer discloses. Any other transfer is an offer. What `transferImpl` would refuse
+   * is refused here where the request and the item show it: another instrument or sender than the item's, a locked
+   * item, a burn the rules do not accept, a special receiving account other than the burn account, a self-transfer and
+   * a transfer of a soulbound item.
    */
   async transferFactory(
     version: 'v1' | 'v2',
@@ -382,18 +393,77 @@ export class Registry {
         'choiceArguments.transfer.receiver: an item cannot be transferred to its own account (a self-transfer splits or merges holdings)'
       );
     }
+    // Splice's V1 wrapper transfers as the sender alone, so it cannot act for an account with another provider.
+    if (version === 'v1' && accountParties(this.admin, sender).some((party) => party !== sender.owner)) {
+      throw new RegistryError(400, 'choiceArguments.transfer.sender: the account has a provider; use the V2 interface');
+    }
     let transferKind: TransferFactoryWithChoiceContext['transferKind'] = 'offer';
     if (burn) {
       transferKind = 'direct';
-    } else if (version === 'v2') {
-      const actors = stringList(args, 'actors', 'choiceArguments');
-      if (accountParties(this.admin, receiver).every((party) => actors.includes(party))) transferKind = 'direct';
+    } else {
+      const actors = version === 'v2' ? stringList(args, 'actors', 'choiceArguments') : [sender.owner];
+      if (accountParties(this.admin, receiver).every((party) => actors.includes(party))) {
+        transferKind = receiver.owner === sender.owner ? 'self' : 'direct';
+      }
+    }
+    const values: ChoiceContextData['values'] = {};
+    const disclosed: ActiveContract[] = [rules];
+    if (transferKind === 'offer') {
+      const preapproval = await this.transferPreapproval(receiver, item.instrumentId.id, rules.payload.operators);
+      if (preapproval !== undefined) {
+        transferKind = 'direct';
+        values[PREAPPROVAL_CONTEXT_KEY] = { tag: 'AV_ContractId', value: preapproval.contractId };
+        disclosed.push(preapproval);
+      }
     }
     return {
       factoryId: rules.contractId,
       transferKind,
-      choiceContext: { choiceContextData: { values: {} }, disclosedContracts: [disclose(rules, excludeDebugFields)] },
+      choiceContext: {
+        choiceContextData: { values },
+        disclosedContracts: disclosed.map((contract) => disclose(contract, excludeDebugFields)),
+      },
     };
+  }
+
+  /**
+   * The receiver's pre-approval that covers the transfer, as `NftPreapproval_Accept` checks it: the one that stays
+   * valid longest. The ledger refuses a transfer that names one that does not fit, so in doubt there is none.
+   *
+   * When the pre-approvals cannot all be read in time, the answer is an offer, which is always valid. Their number may
+   * also exceed what the participant returns, and a version of the package before 0.1.0 has no such template.
+   */
+  private async transferPreapproval(
+    receiver: Account,
+    instrumentId: string,
+    operators: Party[]
+  ): Promise<ActiveContract<NftPreapproval> | undefined> {
+    const collectionId = parseNftInstrumentId(instrumentId)?.collectionId;
+    if (collectionId === undefined) return undefined;
+    let all: ActiveContract<NftPreapproval>[];
+    try {
+      all = await this.ownContracts<NftPreapproval>('NftPreapproval', {
+        signal: AbortSignal.timeout(PREAPPROVALS_READ_MS),
+      });
+    } catch (error) {
+      if (!(error instanceof LedgerError)) throw error;
+      console.error(`ledger: pre-approvals not read, answering with an offer: ${error.message}`);
+      return undefined;
+    }
+    const earliest = this.now().getTime() + CLOCK_SKEW_MS;
+    return all
+      .filter(
+        ({ payload }) =>
+          payload.coversTransfers &&
+          sameAccount(payload.account, receiver) &&
+          (payload.operators == null || operatorsKey(payload.operators) === operatorsKey(operators)) &&
+          (payload.collectionIds == null || payload.collectionIds.includes(collectionId)) &&
+          expiryOf(payload) > earliest
+      )
+      .reduce<ActiveContract<NftPreapproval> | undefined>(
+        (best, next) => (best === undefined || expiryOf(next.payload) > expiryOf(best.payload) ? next : best),
+        undefined
+      );
   }
 
   // Transfer instructions: mint offers and pending transfers (transfer-instruction-v1 and v2)
@@ -749,6 +819,10 @@ function onlyRules(matching: ActiveContract<NftRules>[]): ActiveContract<NftRule
   throw new RegistryError(409, 'several NftRules contracts match; configure the registry operators');
 }
 
+function expiryOf(preapproval: NftPreapproval): number {
+  return preapproval.expiresAt == null ? Infinity : Date.parse(preapproval.expiresAt);
+}
+
 function operatorsKey(operators: Party[]): string {
   return JSON.stringify([...operators].sort());
 }
@@ -795,10 +869,29 @@ function stringList(value: Record<string, unknown>, field: string, path: string)
   return result;
 }
 
-/** A V2 transfer names accounts; a V1 transfer names parties, which are basic accounts. */
+/** What Daml's `partyFromText` accepts. */
+const PARTY = /^[A-Za-z0-9:\-_ ]{1,255}$/;
+
+/**
+ * A V2 transfer names accounts. A V1 transfer names the owners, and the rest of an account in its metadata, which the
+ * ledger reads as `accountFromMeta` of `splice-token-standard-utils` does; so does this.
+ */
 function accountOf(version: 'v1' | 'v2', transfer: Record<string, unknown>, field: 'sender' | 'receiver'): Account {
   const path = 'choiceArguments.transfer';
-  if (version === 'v1') return { owner: stringField(transfer, field, path), provider: null, id: '' };
+  if (version === 'v1') {
+    const owner = stringField(transfer, field, path);
+    const meta = objectField(objectField(transfer, 'meta', path), 'values', `${path}.meta`);
+    const provider = meta[`cip-112/${field}.provider`];
+    const id = meta[`cip-112/${field}.id`] ?? '';
+    if ((provider !== undefined && typeof provider !== 'string') || typeof id !== 'string') {
+      throw new RegistryError(400, `${path}.meta.values: must be a map of strings`);
+    }
+    return {
+      owner: owner === NO_OWNER_V1 ? null : owner,
+      provider: provider !== undefined && PARTY.test(provider) ? provider : null,
+      id,
+    };
+  }
   const account = objectField(transfer, field, path);
   // The JSON encoding of an absent Optional is null or no field.
   const owner = account.owner ?? null;

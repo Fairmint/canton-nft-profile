@@ -1,17 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * A holder wallet built on Digital Asset's `@canton-network/wallet-sdk` (Token Standard V2), and nothing written for
- * NFTs. It holds one party, that party's own Ledger API connection, and a registry URL:
- *
- * - It finds offers and holdings through the SDK (`token.v2.transfer.pending`, `token.v2.utxos.list`);
- * - It answers an offer with `token.v2.transfer.accept` (V2 `TransferInstruction_Accept`), or `token.v1.transfer.accept`
- *   for the CIP-0056 comparison;
- * - It sends an item with `token.v2.transfer.create`, which resolves the instrument through the registry's
- *   `listInstruments`, or with the SDK's lower-level `TokenStandardService.v2.transfer.createTransfer`, which takes the
- *   instrument admin from `/registry/metadata/v1/info` and so also reaches unlisted items;
- * - It submits every command with `ledger.internal.submit`, `actAs` its party only, with exactly the disclosed contracts
- *   the SDK returned from the registry.
+ * A holder wallet built on Digital Asset's `@canton-network/wallet-sdk` (Token Standard V2), with nothing written for
+ * NFTs. It holds one party, that party's own Ledger API connection, and a registry URL.
  *
  * The registry is reached only over HTTP, through the SDK's own registry client, with no credentials (`registryAuth:
  * 'none'`), so the wallet's ledger token never goes to the registry.
@@ -20,7 +11,7 @@
 import { CustomLogAdapter, LedgerProvider, SDK, type LogContext } from '@canton-network/wallet-sdk';
 import { TokenStandardService } from '@canton-network/core-token-standard-service';
 
-/** The SDK package names and versions this adapter is pinned to (package.json pins them exactly). */
+/** Must match the exact versions pinned in package.json. */
 export const WALLET = {
   name: '@canton-network/wallet-sdk',
   version: '1.7.0',
@@ -39,10 +30,9 @@ export interface HolderOptions {
   log?: (line: string) => void;
 }
 
-/** A command and its disclosed contracts, as every SDK token call returns them. */
+/** A command and its disclosed contracts. */
 type Prepared = [command: unknown, disclosedContracts: unknown[]];
 
-/** The prefetched factory and choice context `createTransfer` accepts in place of a registry call. */
 export interface PrefetchedFactory {
   factoryId: string;
   choiceContext: {
@@ -53,16 +43,16 @@ export interface PrefetchedFactory {
 
 export interface Submitted {
   updateId: string;
-  /** The interface the command was exercised on, as the SDK set it. */
+  /** The interface the command was exercised on. */
   interfaceId: string;
   choice: string;
-  /** The template ids of the disclosed contracts the registry returned and the SDK passed on. */
+  /** Template ids of the disclosed contracts. */
   disclosed: string[];
-  /** The transfer's `meta` keys the SDK set, for a transfer. */
+  /** For a transfer, the `meta` keys the SDK set. */
   transferMetaKeys?: string[];
 }
 
-/** A registry that answers no credentials, as `registryAuth: 'none'` does inside the SDK. */
+/** What `registryAuth: 'none'` does inside the SDK. */
 const NO_REGISTRY_AUTH = {
   getAccessToken: async () => '',
   getAuthContext: async () => ({ accessToken: '', userId: '' }),
@@ -78,7 +68,7 @@ function exercise(command: unknown): {
   return (wrapped.ExerciseCommand ?? command) as ReturnType<typeof exercise>;
 }
 
-/** The SDK's error for a failed call: an SDKError, the registry's parsed error body, or the Ledger API's error. */
+/** Text of an SDKError, the registry's parsed error body or the Ledger API's error. */
 export function describeError(error: unknown): string {
   if (error instanceof Error) {
     const cause = (error as { cause?: unknown; originalError?: unknown }).cause;
@@ -116,7 +106,7 @@ export class DaWalletSdkHolder {
 
   static async connect(options: HolderOptions): Promise<DaWalletSdkHolder> {
     const sdk = await DaWalletSdkHolder.createSdk(options);
-    // The lower-level service the SDK's token namespace wraps, on the same ledger connection.
+    // The lower-level service that the SDK's token namespace wraps.
     const ledgerProvider = new LedgerProvider({
       baseUrl: options.ledgerApiUrl,
       accessTokenProvider: {
@@ -129,9 +119,8 @@ export class DaWalletSdkHolder {
   }
 
   /**
-   * The registry's instrument admin, from `/registry/metadata/v1/info`, read once it succeeds. The SDK's pending and
-   * holding queries are party-wide, so an instrument is matched by admin and id, never by id alone: another registry
-   * may use the same id.
+   * The registry's instrument admin. The SDK's pending and holding queries are party-wide, so an instrument is matched
+   * by admin and id, never by id alone: another registry may use the same id.
    */
   private instrumentAdmin(): Promise<string> {
     // A failed lookup is not kept, so the next call asks the registry again.
@@ -142,7 +131,7 @@ export class DaWalletSdkHolder {
     return this.adminPromise;
   }
 
-  /** The pending V2 transfer instructions (mint offers and transfers) of one instrument, through `pending`. */
+  /** The pending V2 transfer instructions (mint offers and transfers) of one instrument. */
   async pendingOf(instrumentId: string): Promise<{ contractId: string; view: unknown }[]> {
     const pending = await this.sdk.token.v2.transfer.pending(this.party);
     const admin = await this.instrumentAdmin();
@@ -154,7 +143,7 @@ export class DaWalletSdkHolder {
       .map((contract) => ({ contractId: contract.contractId, view: contract.interfaceViewValue }));
   }
 
-  /** The pending V1 transfer instructions of one instrument, through `token.v1.transfer.pending`. */
+  /** The pending V1 transfer instructions of one instrument. */
   async pendingV1Of(instrumentId: string): Promise<string[]> {
     const pending = await this.sdk.token.v1.transfer.pending(this.party);
     const admin = await this.instrumentAdmin();
@@ -166,10 +155,7 @@ export class DaWalletSdkHolder {
       .map((contract) => contract.contractId);
   }
 
-  /**
-   * This party's holdings of one instrument through the V2 holding interface (`token.v2.utxos.list`). One query, one
-   * snapshot: each holding's lock status comes from the SDK's own `TokenStandardService.isHoldingLocked`.
-   */
+  /** This party's holdings of one instrument, from one query, so lock states belong to one snapshot. */
   async holdingsOf(instrumentId: string, includeLocked = false): Promise<{ contractId: string; locked: boolean }[]> {
     const all = await this.sdk.token.v2.utxos.list({ partyId: this.party, includeLocked: true });
     const admin = await this.instrumentAdmin();
@@ -184,12 +170,11 @@ export class DaWalletSdkHolder {
       .filter((h) => includeLocked || !h.locked);
   }
 
-  /** Accepts a transfer instruction through V2: `token.v2.transfer.accept(cid, [party], registryUrl)`. */
   async accept(instructionCid: string): Promise<Submitted> {
     return this.submit(await this.sdk.token.v2.transfer.accept(instructionCid, [this.party], this.registryUrl));
   }
 
-  /** Accepts a transfer instruction through CIP-0056 V1: `token.v1.transfer.accept({ ... })`. */
+  /** Accepts through CIP-0056 V1. */
   async acceptV1(instructionCid: string): Promise<Submitted> {
     return this.submit(
       await this.sdk.token.v1.transfer.accept({ transferInstructionCid: instructionCid, registryUrl: this.registryUrl })
@@ -197,7 +182,7 @@ export class DaWalletSdkHolder {
   }
 
   /**
-   * Prepares a V2 transfer with the high-level `token.v2.transfer.create`, which looks the item up in
+   * Prepares a V2 transfer with the SDK's high-level create, which only finds items the registry lists in
    * `listInstruments`.
    */
   async prepareTransfer(instrumentId: string, receiver: string): Promise<Prepared> {
@@ -211,9 +196,8 @@ export class DaWalletSdkHolder {
   }
 
   /**
-   * Prepares a V2 transfer with the SDK's lower-level `TokenStandardService.v2.transfer.createTransfer`, with the admin
-   * the registry publishes at `/registry/metadata/v1/info`. With `prefetched`, the SDK uses that factory and context
-   * and does not call the registry's transfer factory.
+   * Prepares a V2 transfer with the SDK's lower-level `createTransfer`, which also reaches unlisted items. With
+   * `prefetched`, the SDK uses that factory and context and does not call the registry's transfer factory.
    */
   async prepareTransferDirect(
     instrumentId: string,
@@ -250,7 +234,7 @@ export class DaWalletSdkHolder {
     };
   }
 
-  /** Submits a prepared command as this party only (`actAs: [party]`, no `readAs`) with its disclosed contracts. */
+  /** Submits a prepared command as this party only (no `readAs`). */
   async submit(prepared: Prepared): Promise<Submitted> {
     const [command, disclosedContracts] = prepared;
     const wrapped = (command as { ExerciseCommand?: unknown }).ExerciseCommand ? command : { ExerciseCommand: command };
@@ -270,7 +254,7 @@ export class DaWalletSdkHolder {
     };
   }
 
-  /** The interface and choice a prepared command exercises, and its transfer `meta`, without submitting it. */
+  /** What a prepared command would exercise, without submitting it. */
   static describe(prepared: Prepared): { interfaceId: string; choice: string; transferMeta?: unknown } {
     const command = exercise(prepared[0]);
     return {

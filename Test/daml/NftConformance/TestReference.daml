@@ -172,6 +172,7 @@ offerItemTo registry receiver item collectionCid = do
       requestedAt = now
       executeBefore = now `addRelTime` days 1
       reason = "mint"
+      preapprovalCid = None
 
 -- | The reference, driven by the conformance suite. It follows the suite's recommendations too, so it
 -- runs strict.
@@ -803,6 +804,7 @@ test_provider_account = do
       requestedAt = now
       executeBefore = now `addRelTime` days 1
       reason = "mint"
+      preapprovalCid = None
   args <- instructionArgsOf registry (toInterfaceContractId offerCid)
   let accept actors = Submission with
         submitters = actors

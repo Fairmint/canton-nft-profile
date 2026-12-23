@@ -60,6 +60,8 @@ jobs:
         with:
           name: dars
           path: generated/build/*/.daml/dist/*.dar
+          # `.daml` is a hidden folder, which the action skips otherwise.
+          include-hidden-files: true
           if-no-files-found: error
 
   reference-registry:

@@ -33,7 +33,8 @@ class FakeJsonApi {
     return this.requests.filter((request) => request.path === path);
   }
 
-  private readonly fetch = (async (input: string, init: RequestInit) => {
+  readonly fetch = (async (input: string, init: RequestInit) => {
+    init.signal?.throwIfAborted();
     const path = new URL(input).pathname;
     const body = init.body === undefined ? undefined : JSON.parse(String(init.body));
     this.requests.push({ path, body, headers: init.headers as Record<string, string> });
@@ -166,6 +167,22 @@ describe('JsonApiLedger: active contracts', () => {
     assert.equal(api.requestsTo('/v2/state/active-contracts-page')[0]?.body.activeAtOffset, 7);
   });
 
+  it('stops reading pages when the signal aborts', async () => {
+    const stop = new AbortController();
+    const api = new FakeJsonApi(posters(450));
+    const ledger = new JsonApiLedger({
+      url: 'http://ledger',
+      adminParty: ADMIN,
+      fetch: (async (input: string, init: RequestInit) => {
+        const response = await api.fetch(input, init);
+        if (input.endsWith('active-contracts-page')) stop.abort();
+        return response;
+      }) as typeof fetch,
+    });
+    await assert.rejects(ledger.activeContracts(templateRef('NftHolding'), { signal: stop.signal }), LedgerError);
+    assert.equal(api.requestsTo('/v2/state/active-contracts-page').length, 1);
+  });
+
   it('falls back to the unpaged endpoint on a node without the page endpoint, up to the node limit', async () => {
     for (const status of [404, 405] as const) {
       const api = new FakeJsonApi(posters(200));
@@ -288,5 +305,20 @@ describe('JsonApiLedger: one contract', () => {
       token: () => Promise.reject(new Error('no token file')),
     });
     await assert.rejects(withoutToken.ledgerEnd(), LedgerError);
+  });
+
+  it('ends a read whose token never arrives when the signal aborts or the timeout passes', async () => {
+    const options = { url: 'http://ledger', adminParty: ADMIN, token: () => new Promise<never>(() => undefined) };
+    const read = (ledger: JsonApiLedger, signal?: AbortSignal) =>
+      ledger.activeContracts('#p:M:T', signal === undefined ? {} : { signal });
+    // Keeps the test process alive: the timers of AbortSignal.timeout do not.
+    const alive = setTimeout(() => undefined, 10_000);
+    try {
+      await assert.rejects(read(new JsonApiLedger(options), AbortSignal.timeout(10)), LedgerError);
+      await assert.rejects(read(new JsonApiLedger(options), AbortSignal.abort()), LedgerError);
+      await assert.rejects(read(new JsonApiLedger({ ...options, timeoutMs: 10 })), LedgerError);
+    } finally {
+      clearTimeout(alive);
+    }
   });
 });

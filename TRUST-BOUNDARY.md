@@ -196,10 +196,12 @@ trust, with at least one operator independent of the registry. Without one, see
   by accepting a mint offer or a transfer, by acting in a one-step transfer, by allocating the
   receiving side of a settlement, or in advance with an `NftPreapproval`. A pre-approval that does
   not fit refuses the mint or transfer that names it. It does not fall back to an offer.
-- **A pre-approval runs only this package's code.** `NftPreapproval_Accept` has the receiver's
-  authority, and the registry chooses its contracts. It fetches them as this package's
-  `NftTransferInstruction` and `NftRules` first, so a contract of another template makes the
-  transaction fail and cannot act as the receiver.
+- **A pre-approval runs only this package's code, in a version that the receiver's participants
+  vet.** `NftPreapproval_Accept` has the receiver's authority, and the registry chooses its
+  contracts. It fetches them as this package's `NftTransferInstruction` and `NftRules` first, so a
+  contract of another template makes the transaction fail and cannot act as the receiver. A later
+  version of this package is not another package: see
+  [A pre-approval and later versions](#a-pre-approval-and-later-versions).
 - **Custody follows `revocable`, fixed at issuance.** An item that is not revocable (`Some False` or
   `None`) is also signed by the account's parties. The ledger refuses any move, burn or revocation
   of it without them. A revocable item (`Some True`) is signed by the registry and its operators
@@ -271,6 +273,24 @@ trust, with at least one operator independent of the registry. Without one, see
 - An allocation lock expires at the settlement deadline. After it the item is free, the allocation
   can no longer settle, and ending the allocation leaves the item as it is.
 - A lock with only a relative deadline counts as locked (`isUnlocked`).
+
+### A pre-approval and later versions
+
+A Daml upgrade applies to contracts that exist already. Once the participants of the receiving
+account's parties vet a later version of `NftProfileReference-v01`, the registry can use that
+version's code with a pre-approval that was signed under an earlier one. That code runs with the
+receiver's authority, and it need not keep the limits above. The receiver signs nothing for this.
+
+- **The protection is vetting.** While a participant that must confirm for the receiver has not
+  vetted the later version, the ledger refuses to run it.
+- **Uploading a DAR vets its packages by default,** and those include the packages it depends on. So
+  the DAR of an unrelated app can bring in a later version of this one.
+- **Pinning the package id when the pre-approval is created does not limit this.** It selects the
+  version of that one submission only.
+
+Whoever runs the receiver's participant should review each version before vetting it, as
+[Canton's documentation](https://docs.canton.network/global-synchronizer/production-operations/validator-security.md#vetting-a-package-trusts-its-future-versions)
+says. A receiver who does not trust a new version cancels the pre-approval before it is vetted.
 
 ### No independent operator
 
@@ -707,7 +727,8 @@ A wallet and a verifier need not trust other holders, the server's debug fields,
   [Listing](#listing)).
 - A later version of the package can add or change choices, and the server serves contracts of every
   version its participant knows. A wallet or verifier that relies on these rules checks the package
-  id in `templateId`.
+  id in `templateId`. For a pre-approval that check is not enough
+  ([A pre-approval and later versions](#a-pre-approval-and-later-versions)).
 - Not supported: iterated settlement, allocations through CIP-0056 (V1), and minting or burning in a
   settlement leg. To sell a new item, the registry issues it to its own account and allocates it
   from there. A soulbound item cannot be sold that way.

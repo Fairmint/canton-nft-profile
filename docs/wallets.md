@@ -368,6 +368,12 @@ choose the version, so:
 - if the user signs outside the participant, require that the prepared transaction creates the
   pre-approval from that package id.
 
+This fixes the version that creates the pre-approval, not the version that uses it later. Once the
+user's participant vets a later version of the package, the registry can run that version's code
+with the user's authority. So review a new version before it is vetted, also one that comes inside
+another app's DAR, and end the pre-approval first if you do not trust it. See
+[A pre-approval and later versions](../TRUST-BOUNDARY.md#a-pre-approval-and-later-versions).
+
 If a registry has its own pre-approval template, review its code first: it runs with the user's
 authority.
 

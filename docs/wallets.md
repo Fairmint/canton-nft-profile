@@ -368,6 +368,12 @@ choose the version, so:
 - if the user signs outside the participant, require that the prepared transaction creates the
   pre-approval from that package id.
 
+This fixes the version that creates the pre-approval, not the version that uses it later. Once the
+user's participant vets a later version of the package, the registry can run that version's code
+with the user's authority. So review a new version before it is vetted, also one that comes inside
+another app's DAR, and end the pre-approval first if you do not trust it. See
+[A pre-approval and later versions](../TRUST-BOUNDARY.md#a-pre-approval-and-later-versions).
+
 If a registry has its own pre-approval template, review its code first: it runs with the user's
 authority.
 
@@ -380,10 +386,12 @@ this step:
 
 - **Name the operators.** Set `operators` to the ones the user trusts, from a source other than the
   registry's server. With `null`, the registry alone can deliver an item that no operator signed,
-  even a copy of an id that it has already issued.
+  even a copy of an id that it has already issued. An empty list is not a limit to trusted
+  operators: it covers only items that no operator signed.
 - **Say what the user agrees to:** any item of the named collections, soulbound and revocable ones
   too. With `collectionIds` set to `null`, that is every collection, also later ones. Say whether it
-  covers transfers from other holders (`coversTransfers`), and when it ends (`expiresAt`).
+  covers transfers from other holders (`coversTransfers`), and when it ends (`expiresAt`). Nothing
+  limits how many items arrive, and the user may be unable to remove a soulbound one.
 - **Show the open offers first.** The registry can also use it to accept an offer that is already
   open, and an open transfer if it covers transfers. Let the user reject the unwanted ones before.
 - **Say who sees it:** the registry. When it is used, also the registry's operators and the sender.

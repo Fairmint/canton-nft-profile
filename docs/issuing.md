@@ -172,14 +172,17 @@ preapprovalCid <- submit alice $ createCmd NftPreapproval with
   expiresAt = None
 ```
 
-- `operators` limits it to items that exactly these operators sign. `None` accepts any, or none: you
-  alone could then deliver an item that no operator signed, even with the id of an item you already
-  issued. Tell holders your operators. After a change of operators, ask the holders that named the
-  old ones for new pre-approvals.
+- `operators` limits it to items that exactly these operators sign. `Some []` therefore covers only
+  items that no operator signs. `None` accepts any, or none: you alone could then deliver an item
+  that no operator signed, even with the id of an item you already issued. Tell holders your
+  operators. After a change of operators, ask the holders that named the old ones for new
+  pre-approvals.
 - `collectionIds` limits it to these collections. `None` covers all your collections, also later
   ones.
 - `coversTransfers = True` also covers transfers from other holders of your items. Mints are always
-  covered.
+  covered. A sender that has seen the pre-approval can use it again for another covered transfer,
+  without your server.
+- It does not limit how many items arrive.
 - It works until `expiresAt`, if set, and until the holder exercises `NftPreapproval_Cancel`. You
   cannot create, change or extend one. For an account with a provider, the owner and the provider
   create it together, and either of them can cancel it.

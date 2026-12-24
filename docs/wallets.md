@@ -1,7 +1,7 @@
-# Wallets, indexers and verifiers
+# Wallets, apps, indexers and verifiers
 
 How to find, show, accept, transfer, burn and verify items of the Canton NFT Profile
-([CIP-0133](https://github.com/canton-foundation/cips/blob/main/cip-0133/cip-0133.md)).
+([CIP-0133](specification/cip-0133.md)).
 
 An item is an ordinary holding of Token Standard V2 (CIP-0112) with amount `1.0`. A wallet that
 supports Token Standard V2 can already hold it, accept it and send it. To support items well, add
@@ -14,7 +14,8 @@ four things:
 
 The requests below use the JSON Ledger API v2 of the user's own participant (the node that hosts the
 user's party) and the HTTP API of the item's registry. `"<...>"` stands for a value that you fill
-in, sometimes a whole object.
+in, sometimes a whole object. To try them on a ledger on your own computer, follow
+[deploying.md](deploying.md) first.
 
 In TypeScript, the [NFT reader](../nft-reader/README.md) does the first two and checks the
 registry's signature. It has no dependencies.
@@ -28,6 +29,7 @@ registry's signature. It has no dependencies.
 - [Transfer an item](#transfer-an-item)
 - [Burn an item](#burn-an-item)
 - [Pay for an item](#pay-for-an-item)
+- [Sign for an app (CIP-0103)](#sign-for-an-app-cip-0103)
 - [When a context is stale](#when-a-context-is-stale)
 - [Safety checks](#safety-checks)
 - [Verify an item that someone shows you](#verify-an-item-that-someone-shows-you)
@@ -275,9 +277,9 @@ The parts of the view that matter:
   participant that sees the instruction has not vetted the package, so do not count on them: use a
   short `executeBefore`.
 - The view's `meta` shows what is offered: all of the item's own `meta`, with `cip-133/nft-mode` and
-  `cip-133/nft-revocable`. These two keys are proposed for CIP-0133, so another registry may not set
-  them. Then look for the terms in the contract's own fields, or tell the user that they are
-  unknown. `readNftOfferTerms` in `nft-reader` reads them.
+  `cip-133/nft-revocable`. Another registry may not set them. Then look for the terms in the
+  contract's own fields, or tell the user that they are unknown. `readNftOfferTerms` in `nft-reader`
+  reads them.
 - `transfer.meta` is the sender's text. It does not describe the item.
 
 If the offer shows no item at all, advise the user to decline. An outdated version of the reference
@@ -546,6 +548,125 @@ the item. Show who the executors are.
 If the item is not locked yet and its content is not final, tell the user that the registry can
 still change the content before the settlement.
 
+## Sign for an app (CIP-0103)
+
+An app in a browser has no participant of its own to submit to. It asks the user's wallet to sign,
+through the dApp API of
+[CIP-0103](https://github.com/canton-foundation/cips/blob/main/cip-0103/cip-0103.md). Every action
+on this page works this way: the app builds the same command, and the wallet prepares, signs and
+submits it.
+
+| Step                         | Who            | How                                                                                          |
+| ---------------------------- | -------------- | -------------------------------------------------------------------------------------------- |
+| Connect, find the user       | App            | `connect`, then the `partyId` of `getPrimaryAccount`                                         |
+| Read items and offers        | App            | `ledgerApi`, with the queries of this page                                                   |
+| Get the context or factory   | App            | From the registry's server, just before the next step                                        |
+| Ask for the signature        | App            | `prepareExecute`                                                                             |
+| Check, show, sign and submit | Wallet or user | See [What the wallet checks](#what-the-wallet-checks)                                        |
+| Learn the outcome            | App            | The `txChanged` event with the same `commandId`: `executed`, with an `updateId`, or `failed` |
+
+### What the app sends
+
+A read, here the end of the ledger. The query for items is a `post` to `/v2/state/active-contracts`,
+with the request of [Find a user's items](#find-a-users-items) as `body`.
+
+```json
+{
+  "method": "ledgerApi",
+  "params": { "requestMethod": "get", "resource": "/v2/state/ledger-end" }
+}
+```
+
+If the wallet is a server (`providerType` is `remote` in the answer of `status`), CIP-0103 has the
+app read from the participant directly when the wallet gives it the address and token, in `network`
+of the same answer.
+
+Accepting an offer:
+
+```json
+{
+  "method": "prepareExecute",
+  "params": {
+    "commandId": "<a new id for this action>",
+    "actAs": ["<alice>"],
+    "commands": [
+      {
+        "ExerciseCommand": {
+          "templateId": "#splice-api-token-transfer-instruction-v2:Splice.Api.Token.TransferInstructionV2:TransferInstruction",
+          "contractId": "<instruction contract id>",
+          "choice": "TransferInstruction_Accept",
+          "choiceArgument": {
+            "actors": ["<alice>"],
+            "extraArgs": { "context": "<choiceContextData>", "meta": { "values": {} } }
+          }
+        }
+      }
+    ],
+    "disclosedContracts": "<disclosedContracts>"
+  }
+}
+```
+
+A transfer, a burn, a rejection, a withdrawal and a pre-approval differ only in `commands` and
+`disclosedContracts`: take both from the request on this page. The rest is not the same as in a
+request to the participant:
+
+- `commands` is directly in `params`, and there is no `userId`. A wallet can refuse a field that it
+  does not know. For the same reason, send only `templateId`, `contractId`, `createdEventBlob` and
+  `synchronizerId` of each disclosed contract.
+- For a pre-approval, set `packageIdSelectionPreference`, as in
+  [Pre-approve a registry](#pre-approve-a-registry).
+- The answer does not mean that the transaction is done. A wallet that is a server answers with a
+  `userUrl`: open it, so that the user can approve there. Then wait for `txChanged`.
+- Error `4001` means that the user refused. Do not ask again by yourself.
+- After `failed`, read the item or offer again, and follow
+  [When a context is stale](#when-a-context-is-stale). The user can take minutes to approve, and the
+  context can go stale in that time.
+
+An action that needs two parties, such as one of an account with a provider, needs both to authorize
+one transaction. A wallet that signs for one of them cannot complete it alone.
+
+### What the wallet checks
+
+The commands, the context and the disclosed contracts come from the app, and the app can be hostile.
+So the wallet prepares the transaction itself (`POST /v2/interactive-submission/prepare`) and
+decides on the prepared transaction, not on what the app says about it:
+
+- **What happens to the user's items.** Read the `Holding` contracts that the transaction creates
+  and archives, by instrument id. Accepting an offer adds one item to the user's account. A transfer
+  or a burn archives the one holding that it names, and a transfer that waits for its receiver
+  creates it again, locked. Warn about any other holding of the user that the transaction archives.
+- **What the user agrees to.** For an offer, show the item and its terms as in
+  [Find and show an offer](#find-and-show-an-offer), from the instruction on the ledger. For a
+  transfer, show the receiver and the deadline. For a burn, say that it cannot be undone.
+- **Whose code runs.** Apply the [safety checks](#safety-checks) to every contract that the
+  transaction uses, disclosed ones too. The signatories and template id of a disclosed contract are
+  part of its blob, which the ledger checks. Do not use what stands beside the blob.
+- **What it does not recognise.** Show it as unknown. A pre-approval is a contract that the user
+  signs and that others use later, so show its fields too.
+
+Compute the hash to sign from the prepared transaction. Do not take it from the participant's answer
+unless you trust that participant.
+
+### Prove who the user is
+
+`signMessage` lets an app check that its user controls the party that owns an item, for example at a
+door (see [Verify an item](#verify-an-item-that-someone-shows-you)):
+
+1. Send a message that names your app and has a random value that you use once and that soon
+   expires.
+2. The wallet returns the signature, or answers with a `userUrl` and then sends it in an event.
+3. Check the signature with the party's public key.
+4. Check that the key is the party's. The wallet reports one in `publicKey`, but that alone proves
+   nothing. The part of a party id after `::` is the fingerprint of the key that controls the
+   party's namespace. For an Ed25519 key it is `1220` followed by the SHA-256, in hex, of the bytes
+   `00 00 00 0c` and the 32 bytes of the key. A party can sign with another key than that one. Its
+   signing keys are then in the network's topology.
+
+CIP-0103 does not fix how a wallet encodes the message before it signs, so test with the wallets
+that you support. A proof that does not depend on it: create a contract with a choice that only the
+owner's party controls, and let the user exercise it through `prepareExecute`.
+
 ## When a context is stale
 
 A registry replaces its rules contract when it declares a collection or changes its settings. A
@@ -641,7 +762,8 @@ these checks but the second in TypeScript, and `publicFetchProblems` in `NftProf
 
 **This proves who owns the item, not who is showing it.** Anyone who was ever sent the created event
 can send it on. Before you let somebody in or grant something, make them prove that they are
-`holdingView.account.owner`, for example by signing a fresh challenge with that party's key.
+`holdingView.account.owner`, for example by signing a fresh challenge with that party's key. See
+[Prove who the user is](#prove-who-the-user-is).
 
 If the item is revocable and you rely on that, also ask the registry whether it has revoked the
 item. A revocation can be delayed (see

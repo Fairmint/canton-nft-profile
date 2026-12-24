@@ -5,4 +5,5 @@ packages:
   - NftProfileReference
   - NftProfileConformance
   - Test
+  - examples/equity-certificate
   - examples/quickstart

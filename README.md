@@ -5,9 +5,8 @@ certificates, licences, game items. An item is an ordinary holding of the networ
 with amount 1, so wallets that support Token Standard V2 can hold, show and transfer it, and venues
 can settle it against payment.
 
-This repository implements
-[CIP-0133](https://github.com/canton-foundation/cips/blob/main/cip-0133/cip-0133.md), "Canton NFT
-Profile on Token Standard V2", which is approved. It contains:
+This repository implements CIP-0133, "Canton NFT Profile on Token Standard V2". The
+[specification](docs/specification/README.md) is here too. The repository contains:
 
 - the `Nft` interface that every item implements;
 - a reference implementation in Daml, Canton's language for contracts, that you can use as it is;
@@ -24,20 +23,21 @@ handle them.
 
 **It is not for** several equal copies held as one balance: use an ordinary token instrument. It has
 no marketplace listings or escrow. An item can state a royalty and an end date, but the ledger
-enforces neither. The CIP has a
-[table of use cases](https://github.com/canton-foundation/cips/blob/main/cip-0133/cip-0133.md#10-use-cases-informative)
-and a list of what is
-[out of scope](https://github.com/canton-foundation/cips/blob/main/cip-0133/cip-0133.md#scope).
+enforces neither. The specification has a
+[table of use cases](docs/specification/cip-0133.md#10-use-cases-informative) and a list of what is
+[out of scope](docs/specification/cip-0133.md#scope).
 
 ## Choose your path
 
-| You want to                                       | Start with                                                                            |
-| ------------------------------------------------- | ------------------------------------------------------------------------------------- |
-| Issue items with the reference implementation     | The [quickstart](#quickstart), then [docs/issuing.md](docs/issuing.md)                |
-| Write your own templates, or change the reference | [docs/implementing.md](docs/implementing.md)                                          |
-| Build a wallet, an indexer or a verifier          | [docs/wallets.md](docs/wallets.md), and the [TypeScript reader](nft-reader/README.md) |
-| Run a registry server                             | [reference-registry/README.md](reference-registry/README.md)                          |
-| Compare with ERC-721                              | [docs/erc721.md](docs/erc721.md)                                                      |
+| You want to                                                       | Start with                                                                            |
+| ----------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| Issue items with the reference implementation                     | The [quickstart](#quickstart), then [docs/issuing.md](docs/issuing.md)                |
+| Set up a registry on a running ledger or on DevNet                | [docs/deploying.md](docs/deploying.md)                                                |
+| Build an application on it, by example                            | The [equity certificate example](examples/equity-certificate/README.md)               |
+| Write your own templates, or change the reference                 | [docs/implementing.md](docs/implementing.md)                                          |
+| Build a wallet, an indexer or a verifier, or ask a wallet to sign | [docs/wallets.md](docs/wallets.md), and the [TypeScript reader](nft-reader/README.md) |
+| Run a registry server                                             | [reference-registry/README.md](reference-registry/README.md)                          |
+| Compare with ERC-721, or move from it                             | [docs/erc721.md](docs/erc721.md)                                                      |
 
 ## Quickstart
 
@@ -115,7 +115,7 @@ that a contract runs exactly this code.
 | `CredentialRecordApi`   | The `Credential` interface of the draft [Credentials Standard](https://github.com/canton-foundation/cips/pull/204), copied unchanged from Splice so that an item can also be a credential. The packages above do not use it |
 | `reference-registry`    | The registry server, in TypeScript. It answers the token standard's HTTP API                                                                                                                                                |
 | `nft-reader`            | The reader, in TypeScript. It decodes items from the JSON Ledger API and says whether a wallet may offer a transfer                                                                                                         |
-| `Test`, `examples`      | The tests, and the quickstart                                                                                                                                                                                               |
+| `Test`, `examples`      | The tests, the quickstart and the equity certificate example                                                                                                                                                                |
 
 The two interface packages have a `fairmint-placeholder-` prefix until Splice, the project that
 maintains the token standard, publishes its own packages under the final names. The prefix keeps the

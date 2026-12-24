@@ -75,8 +75,8 @@
     {
       "name": "NftProfileReference-v01",
       "version": "0.2.1",
-      "packageId": "ab8dd2e6e86624ee7691de35f9a96b18aea6179b9ec442a56512637e2a96dc0d",
-      "darSha256": "cf22c7e2f3b078ea6224bc82493dd74852251e2856e163482fd2f8deb9374fc5",
+      "packageId": "165a399be4d8e9699b6c8517114a7a5b5f836328114615987d82398c0a717dad",
+      "darSha256": "c71962a023a3ff731987290bf039ea07f555e2e72d56604efe29f58fcdc81263",
       "sdkVersion": "3.4.10",
       "released": true
     },

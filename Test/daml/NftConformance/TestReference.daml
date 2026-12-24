@@ -909,6 +909,9 @@ test_revoke_locked_item_alone = do
   firstRecordCid <- revokeAlone firstCid
   secondRecordCid <- revokeAlone secondCid
   mustFail "closing with one of two records" (closeThree firstRecordCid None)
+  mustFailWithMessage "only for an allocation named in pending" $ byRegistry $
+    exerciseCmd firstRecordCid NftRevokedLock_Close with
+      rulesCid = registry.rulesCid; pending = None; furtherRecords = Some [secondRecordCid]
   _ <- submitChecked adapter (closeThree firstRecordCid (Some [secondRecordCid]))
   noRecordLeft
   freed <- queryFilter @NftHolding registry.admin

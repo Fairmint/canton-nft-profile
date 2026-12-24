@@ -1082,13 +1082,16 @@ template NftRevokedLock
           -- ^ `None` if it has already ended, as it can after its deadline.
         furtherRecords : Optional [ContractId NftRevokedLock]
           -- ^ The records of the other items of the same allocation that were
-          -- revoked alone, to close with it. Added in 0.2.1.
+          -- revoked alone, to close with it. Refused unless `pending` names the
+          -- allocation, so no record of another one is lost. Added in 0.2.1.
       controller admin
       do
+        let requireOneRecord = require "furtherRecords: only for an allocation named in pending"
+              (null (fromOptional [] furtherRecords))
         case pending of
-          None -> pure ()
+          None -> requireOneRecord
           Some (NftPending_Transfer instructionCid) -> do
-            require "furtherRecords: a transfer has one item" (null (fromOptional [] furtherRecords))
+            requireOneRecord
             exercise instructionCid NftTransferInstruction_CloseRevoked with revokedLockCid = self
           Some (NftPending_Allocation allocationCid) ->
             exercise allocationCid NftAllocation_CloseRevoked with revokedLockCid = self; rulesCid; furtherRecords

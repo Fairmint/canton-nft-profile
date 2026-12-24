@@ -186,7 +186,7 @@ const CLOCK_SKEW_MS = 60_000;
  */
 const PREAPPROVALS_READ_MS = 5_000;
 
-/** The most allocations a settlement request, and the most items an allocation request, may name. */
+/** The most allocations a settlement request may name, and the most items a settlement or allocation request may send. */
 export const MAX_REQUEST_ENTRIES = 100;
 
 /** How many contracts one request reads from the ledger at the same time. */
@@ -516,31 +516,39 @@ export class Registry {
       throw new RegistryError(400, 'choiceArguments.allocation.transferLegSides: must name items of this registry');
     }
     const inputs = stringList(args, 'inputHoldingCids', 'choiceArguments');
-    let rules: ActiveContract<NftRules>;
-    if (inputs.length > 0) {
-      if (inputs.length > 1) {
-        throw new RegistryError(400, 'choiceArguments.inputHoldingCids: an allocation sends at most one item');
-      }
-      const holding = await this.ownContract<NftHolding>('NftHolding', inputs[0] as string);
+    if (inputs.length > legIds.size) {
+      throw new RegistryError(400, 'choiceArguments.inputHoldingCids: must name one holding for each item sent');
+    }
+    const holdings = await mapInGroups(inputs, async (id) => {
+      const holding = await this.ownContract<NftHolding>('NftHolding', id);
       if (holding === undefined || this.isWithheld(holding.payload.holding.instrumentId.id)) {
         throw new RegistryError(400, 'choiceArguments.inputHoldingCids: is not an active item of this registry');
       }
       if (!legIds.has(holding.payload.holding.instrumentId.id)) {
         throw new RegistryError(
           400,
-          "choiceArguments.inputHoldingCids: the holding is not the sent instrument in the authorizer's account"
+          "choiceArguments.inputHoldingCids: the holding is not a sent instrument in the authorizer's account"
         );
       }
       if (holding.payload.nft.mode !== 'NftMode_Transferable') {
         throw new RegistryError(400, SOULBOUND_TRANSFER_REFUSAL);
       }
+      return holding;
+    });
+    const operatorSets = new Map(
+      holdings.map(({ payload }) => [operatorsKey(payload.operators), payload.operators] as const)
+    );
+    let rules: ActiveContract<NftRules> | undefined;
+    for (const operators of operatorSets.values()) {
       rules = await this.rulesOf(
-        holding.payload.operators,
+        operators,
         "choiceArguments.inputHoldingCids: the holding's operators differ from the registry's; the registry has not moved the item to its current operators"
       );
-    } else {
-      rules = await this.anyRules();
     }
+    if (operatorSets.size > 1) {
+      throw new RegistryError(400, 'choiceArguments.inputHoldingCids: the items belong to different rules contracts');
+    }
+    rules ??= await this.anyRules();
     return {
       factoryId: rules.contractId,
       choiceContext: { choiceContextData: { values: {} }, disclosedContracts: [disclose(rules, excludeDebugFields)] },
@@ -580,6 +588,11 @@ export class Registry {
       }
       return allocation;
     });
+    // Each sent item is two contracts to read: its locked holding and its content.
+    const inputs = allocations.flatMap((allocation) => allocationInputs(allocation.payload));
+    if (inputs.length > 2 * MAX_REQUEST_ENTRIES) {
+      throw new RegistryError(400, `choiceArguments.allocations: must send at most ${MAX_REQUEST_ENTRIES} items`);
+    }
     const operatorSets = new Set(allocations.map((allocation) => operatorsKey(allocation.payload.operators)));
     if (operatorSets.size > 1) {
       throw new RegistryError(400, 'choiceArguments.allocations: the allocations belong to different rules contracts');
@@ -588,7 +601,7 @@ export class Registry {
       (allocations[0] as ActiveContract<NftAllocation>).payload.operators,
       "choiceArguments.allocations: the allocations' operators differ from the registry's; withdraw or cancel them and allocate again"
     );
-    const extra = await this.activeContracts(allocations.flatMap((allocation) => allocationInputs(allocation.payload)));
+    const extra = await this.activeContracts(inputs);
     return {
       factoryId: rules.contractId,
       choiceContext: {
@@ -599,8 +612,8 @@ export class Registry {
   }
 
   /**
-   * Withdraw and cancel read the rules from `nft-profile-reference/rules` while the sent item is still locked
-   * (`releaseAllocation`). The rules, the locked holding and the allocated item are disclosed. The choices accept any
+   * Withdraw and cancel read the rules from `nft-profile-reference/rules` while the sent items are still locked
+   * (`releaseAllocation`). The rules, the locked holdings and the allocated items are disclosed. The choices accept any
    * rules of the registry, so an allocation made before a change of operators can be ended.
    */
   async allocationContext(allocationId: string, excludeDebugFields: boolean): Promise<ChoiceContext> {
@@ -775,7 +788,9 @@ export function instrumentOf(item: NftItem, held: boolean, asOf: string): Instru
 }
 
 function allocationInputs(allocation: NftAllocation): string[] {
-  return [allocation.lockedHolding, allocation.allocatedItem].filter((id): id is string => id != null);
+  return [allocation, ...(allocation.furtherItems ?? [])]
+    .flatMap((item) => [item.lockedHolding, item.allocatedItem])
+    .filter((id): id is string => id != null);
 }
 
 function rulesContext(

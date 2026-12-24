@@ -1,0 +1,99 @@
+-- | A marketplace listing: the owner signs a price and goes offline, and any of the named buyers
+-- completes the sale alone. An example of a template built on the reference, not a part of it.
+module NftConformance.TestListing where
+
+import DA.Assert (assertWithinDeadline, (===))
+import DA.Foldable (forA_)
+import DA.Optional (fromSomeNote)
+import DA.Time (addRelTime, days)
+
+import Daml.Script
+
+import Splice.Api.Token.MetadataV1
+import Splice.Api.Token.HoldingV2 qualified as V2
+import Splice.Api.Token.TransferInstructionV2 qualified as V2
+import Splice.TokenStandard.Utils (basicAccount)
+
+import Nft.Profile.Reference
+import Nft.Profile.Conformance
+import NftConformance.TestReference
+
+-- | One item for sale. The price is an item too, to keep the example short: a payment is a transfer
+-- of any other token of the standard, with its registry's factory and context.
+template Listing
+  with
+    seller : Party
+    buyers : [Party]
+    itemCid : ContractId V2.Holding
+    itemId : V2.InstrumentId
+    priceId : V2.InstrumentId
+    itemFactory : ContractId V2.TransferFactory
+      -- ^ The seller fixes both factories. Their code runs with the seller's authority, so a buyer
+      -- must not choose them. A registry can replace its factory; the seller then lists again.
+    priceFactory : ContractId V2.TransferFactory
+    expiresAt : Time
+  where
+    signatory seller
+    observer buyers
+
+    -- | Move the item to the buyer and the payment to the seller, or neither.
+    choice Listing_Buy : ()
+      with
+        buyer : Party
+        paymentCid : ContractId V2.Holding
+        requestedAt : Time
+      controller buyer
+      do
+        assertMsg "buyer: is not named in the listing" (buyer `elem` buyers)
+        assertWithinDeadline "expiresAt" expiresAt
+        let move factory sender receiver instrumentId holdingCid = do
+              result <- exercise factory V2.TransferFactory_Transfer with
+                transfer = V2.Transfer with
+                  sender = basicAccount sender
+                  receiver = basicAccount receiver
+                  amount = 1.0
+                  instrumentId
+                  requestedAt
+                  executeBefore = expiresAt
+                  inputHoldingCids = [holdingCid]
+                  meta = emptyMetadata
+                actors = [sender, receiver]
+                extraArgs = ExtraArgs with context = emptyChoiceContext; meta = emptyMetadata
+              case result.output of
+                V2.TransferInstructionResult_Completed _ -> pure ()
+                _ -> abort "the transfer did not complete"
+        move itemFactory seller buyer itemId itemCid
+        move priceFactory buyer seller priceId paymentCid
+
+test_buy_from_an_offline_seller : Script ()
+test_buy_from_an_offline_seller = do
+  gallery <- setupRegistry "li" True
+  vouchers <- setupRegistry "li-vouchers" True
+  [seller, buyer, stranger] <- forA ["li-seller", "li-buyer", "li-stranger"] allocateParty
+  itemCid <- issue (referenceAdapter "li" gallery "posters" transferable) seller "1"
+  paymentCid <- issue (referenceAdapter "li-vouchers" vouchers "posters" transferable) buyer "1"
+  item <- holdingOf seller itemCid
+  payment <- holdingOf buyer paymentCid
+  now <- getTime
+  listingCid <- submit seller do
+    createCmd Listing with
+      seller; buyers = [buyer]; itemCid
+      itemId = item.instrumentId; priceId = payment.instrumentId
+      itemFactory = toInterfaceContractId gallery.rulesCid
+      priceFactory = toInterfaceContractId vouchers.rulesCid
+      expiresAt = now `addRelTime` days 7
+  -- What the marketplace hands to the buyer.
+  listingD <- fromSomeNote "listing" <$> queryDisclosure seller listingCid
+  itemD <- fromSomeNote "item" <$> queryDisclosure seller (coerceContractId itemCid : ContractId NftHolding)
+  rulesDs <- forA [gallery, vouchers] rulesDisclosure
+  let buy party paymentCid = Submission with
+        submitters = [party]
+        disclosures = listingD :: itemD :: rulesDs
+        commands = exerciseCmd listingCid Listing_Buy with buyer = party; paymentCid; requestedAt = now
+  mustFail "a stranger buying" (buy stranger paymentCid)
+  mustFail "paying with the item that is for sale" (buy buyer itemCid)
+  let sale = buy buyer paymentCid
+  submit (actAs sale.submitters <> discloseMany sale.disclosures) sale.commands
+  forA_ [(buyer, item.instrumentId), (seller, payment.instrumentId)] \(owner, instrumentId) -> do
+    held <- queryInterface @V2.Holding owner
+    [ holding.instrumentId | (_, Some holding) <- held, holding.account == basicAccount owner ] === [instrumentId]

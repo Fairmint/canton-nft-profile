@@ -2,7 +2,7 @@
 
 A holder wallet for the NFT Profile reference registry built on Digital Asset's
 [`@canton-network/wallet-sdk`](https://www.npmjs.com/package/@canton-network/wallet-sdk) (pinned at
-exactly `1.7.0`, with its `@canton-network/core-token-standard-service` at `2.4.0`). Nothing in it
+exactly `1.9.0`, with its `@canton-network/core-token-standard-service` at `2.9.0`). Nothing in it
 is written for NFTs: it uses the SDK's Token Standard V2 calls, and it holds one party, that party's
 own Ledger API connection and the registry URL. It is its own package so the reference server stays
 dependency-free.
@@ -34,11 +34,9 @@ Things to know about the SDK against this registry:
   admin directly (from `/registry/metadata/v1/info`) and works for any item.
 - Every SDK transfer sets `splice.lfdecentralizedtrust.org/reason` in `transfer.meta` (empty without
   a memo). The reference accepts it.
-- `token.v2.transfer.create` takes `actors`, `inputUtxos`, `meta` and `expirationDate` in its type
-  but does not pass them on in 1.7.0 (`expirationDate` is passed as `expirationDate`, which
-  `createTransfer` reads as `expiryDate`). The defaults suit the reference: actors are the sender
-  account's parties, the input is the one unlocked holding of amount 1, and the transfer expires
-  after a day.
+- `token.v2.transfer.create` takes optional `actors`, `inputUtxos`, `meta` and `expirationDate`. The
+  adapter leaves them out, because the defaults suit the reference: actors are the sender account's
+  parties, the input is the one unlocked holding of amount 1, and the transfer expires after a day.
 - The SDK rejects a registry error with the registry's parsed body (`{"error": ...}`) and does not
   expose the HTTP status.
 

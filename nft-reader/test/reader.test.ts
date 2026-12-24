@@ -15,15 +15,18 @@ import {
   isSoulbound,
   NFT_INTERFACE_ID,
   NFT_META_KEYS,
+  NFT_OFFER_KEYS,
   nftContentOf,
   nftInstrumentIdText,
   nftMetaProblems,
+  nftValidity,
   nftViewOf,
   parseNftInstrumentId,
   readCredentialView,
   readHoldingEvent,
   readItem,
   readNftContent,
+  readNftOfferTerms,
   readNftView,
   readNftViewOf,
   renderNftMetadata,
@@ -306,12 +309,68 @@ describe('instrument ids and metadata', () => {
     assert.deepEqual(nftMetaProblems({ values: { ...META, [NFT_META_KEYS.description]: '' } }), []);
     assert.deepEqual(
       nftMetaProblems({ values: { [NFT_META_KEYS.name]: '', 'cip-133/nft-color': 'red', 'example.com/k': 'v' } }),
-      [
-        'meta: cip-133/nft-name must be non-empty',
-        'meta: cip-133/nft-color is reserved for later versions of the profile',
-      ]
+      ['meta: cip-133/nft-name must be non-empty']
     );
     assert.equal(nftMetaProblems({ values: { ...META, [NFT_META_KEYS.contentHash]: 'md5' } }).length, 1);
+  });
+
+  test('reads and checks the collection, expiry, royalty and final keys', () => {
+    const content = {
+      name: 'Item',
+      collectionName: 'Posters',
+      collectionUri: 'https://example.com/posters.json',
+      expiresAt: '2028-02-29T00:00:00Z',
+      royaltyBps: '250',
+      royaltyRecipient: 'artist::1220ab',
+      contentFinal: 'true',
+    };
+    const { values } = renderNftMetadata(content);
+    assert.deepEqual(readNftContent(values), content);
+    assert.deepEqual(readNftContent({ ...META, [NFT_META_KEYS.expiresAt]: '' }), {
+      ...readNftContent(META),
+      expiresAt: '',
+    });
+
+    for (const expiresAt of ['2027-02-29T00:00:00Z', '2027-01-31', '2027-01-31T24:00:00Z', '0000-01-01T00:00:00Z']) {
+      assert.throws(() => renderNftMetadata({ name: 'Item', expiresAt }), /nft-expires-at must be a UTC time/);
+    }
+    for (const royaltyBps of ['0', '010', '10001', '-5', '2.5']) {
+      assert.throws(() => renderNftMetadata({ ...content, royaltyBps }), /nft-royalty-bps must be a whole number/);
+      const read = readNftContent({ ...values, [NFT_META_KEYS.royaltyBps]: royaltyBps });
+      assert.equal(read.royaltyBps ?? read.royaltyRecipient, undefined);
+    }
+    assert.throws(() => renderNftMetadata({ name: 'Item', royaltyBps: '250' }), /must be set together/);
+    assert.throws(() => renderNftMetadata({ ...content, royaltyRecipient: 'a@b' }), /must be a party id/);
+    assert.deepEqual(readNftContent({ ...META, [NFT_META_KEYS.royaltyBps]: '250' }), readNftContent(META));
+    assert.throws(() => renderNftMetadata({ name: 'Item', contentFinal: 'yes' }), /nft-content-final must be true/);
+    assert.deepEqual(readNftContent({ ...META, [NFT_META_KEYS.contentFinal]: 'yes' }), readNftContent(META));
+  });
+
+  test('reads what an offer says of its item, and refuses those keys on an item', () => {
+    const { mode, revocable } = NFT_OFFER_KEYS;
+    assert.deepEqual(readNftOfferTerms({ ...META, [mode]: 'soulbound', [revocable]: 'true' }), {
+      soulbound: true,
+      revocable: true,
+    });
+    assert.deepEqual(readNftOfferTerms({ [mode]: 'transferable', [revocable]: 'false' }), {
+      soulbound: false,
+      revocable: false,
+    });
+    assert.deepEqual(readNftOfferTerms({ ...META, [mode]: 'other', [revocable]: 'yes' }), {});
+    assert.deepEqual(nftMetaProblems({ values: { ...META, [mode]: 'soulbound', [revocable]: 'true' } }), [
+      `meta: ${mode} describes an offer and is not set on an item`,
+      `meta: ${revocable} describes an offer and is not set on an item`,
+    ]);
+  });
+
+  test('tells a valid item from an expired one and from one whose expiry cannot be read', () => {
+    const at = (expiresAt: string, now: string) =>
+      nftValidity({ ...META, [NFT_META_KEYS.expiresAt]: expiresAt }, new Date(now)).status;
+    assert.equal(nftValidity(META, new Date()).status, 'no-expiry');
+    assert.equal(at('2027-01-31T00:00:00Z', '2027-01-30T23:59:59.999Z'), 'valid');
+    assert.equal(at('2027-01-31T00:00:00Z', '2027-01-31T00:00:00Z'), 'expired');
+    for (const expiresAt of ['', 'never', '2027-01-31']) assert.equal(at(expiresAt, '2020-01-01'), 'unreadable');
+    assert.equal(at('2027-01-31T00:00:00Z', 'not a date'), 'unreadable');
   });
 });
 

@@ -1,8 +1,10 @@
 # Maintainers
 
+Notes for the people who maintain this repository.
+
 ## Repository settings
 
-Apply these when the repository is created, and check them after any change to its settings:
+Recommended settings:
 
 - [ ] Private vulnerability reporting is enabled. [`SECURITY.md`](SECURITY.md) depends on it.
 - [ ] Default workflow permissions: read repository contents only. Workflows cannot create or
@@ -46,8 +48,15 @@ Apply these when the repository is created, and check them after any change to i
 Pushing the tag, or publishing a GitHub release that creates it, does the same. If a run fails
 halfway, re-run it: it adds what is missing. The version is the newest one in `CHANGELOG.md`, and
 its tag has a `v` in front (`v0.1.0`). The workflow runs all of CI, compares the DARs it built with
-`released-packages.json`, and attaches them. Never attach a DAR by hand. A pull request that changes
-the release files runs everything but the publishing.
+`released-packages.json`, and attaches them. A pull request that changes the release files runs
+everything but the publishing.
+
+## After a release
+
+On a network where the packages are deployed, vet the new version on the participants of the
+registry and its operators. When every participant that hosts one of the parties has it, remove the
+vetting of the superseded version from the registry's and the operators' participants. Until then a
+submitter can name the superseded version, and the ledger runs its choices.
 
 ## Publish the TypeScript reader
 

@@ -6,7 +6,7 @@
 -- The registry issues a card as a mint offer the member accepts, and can revoke it. It has no
 -- transfer factory, no allocations, no burns and no V1 interfaces, so the suite skips the checks of
 -- those parts and says so. The example shows the least a registry needs, not a design to copy: it
--- keeps no record of the ids it issued and has no operator signatory, which CIP-0133 recommends.
+-- keeps no record of the ids it issued and has no operator signatory.
 module NftConformance.ExampleAdapter where
 
 import DA.Assert (assertWithinDeadline, (===))
@@ -90,7 +90,7 @@ template CardOffer
         expiresAt = Some transfer.executeBefore
         availableActions = Map.fromList
           [(V2.TIA_Accept, [member this]), (V2.TIA_Reject, [member this]), (V2.TIA_Withdraw, [[registry]])]
-        meta = emptyMetadata
+        meta = nftInstructionMeta content cardView
       transferInstruction_acceptExtraObservers _ = []
       transferInstruction_rejectExtraObservers _ = []
       transferInstruction_withdrawExtraObservers _ = []
@@ -180,7 +180,7 @@ test_example_conformance = do
   registry <- allocateParty "cards-registry"
   runConformance (cardAdapter registry)
 
--- | What the green run covered: these six checks passed, and the suite skipped every other one,
+-- | What the green run covered: these seven checks passed, and the suite skipped every other one,
 -- because a card has nothing for it to check. Pinning the list makes a check that stops running
 -- visible. Each line of the report gives the reason.
 test_example_report : Script ()
@@ -188,9 +188,9 @@ test_example_report = do
   registry <- allocateParty "cards-registry"
   results <- conformanceReport (cardAdapter registry)
   passedChecks results ===
-    ["mint offer", "instruction actors", "co-actors", "public fetch", "revocation", "revocation reason"]
+    ["mint offer", "instruction actors", "co-actors", "offer description", "public fetch", "revocation", "revocation reason"]
   failedChecks results === []
   warnedChecks results === []
-  length (skippedChecks results) === length results - 6
+  length (skippedChecks results) === length results - 7
   [ renderResult line | line <- results, line.name == "burn" ] ===
     ["SKIPPED burn (CIP-0133 sections 4 and 5): the adapter declares burnsAccepted = False"]

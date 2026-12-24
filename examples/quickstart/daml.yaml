@@ -12,8 +12,8 @@ dependencies:
 data-dependencies:
   # The profile: the `Nft` interface, its helpers and the reference implementation.
   - ../../NftProfileApi/.daml/dist/fairmint-placeholder-splice-api-token-non-fungible-v1-0.0.1.dar
-  - ../../NftProfileUtils/.daml/dist/NftProfileUtils-v01-0.1.0.dar
-  - ../../NftProfileReference/.daml/dist/NftProfileReference-v01-0.1.0.dar
+  - ../../NftProfileUtils/.daml/dist/NftProfileUtils-v01-0.2.1.dar
+  - ../../NftProfileReference/.daml/dist/NftProfileReference-v01-0.2.1.dar
   # The Splice token standard.
   - ../../libs/splice/daml/dars/splice-api-token-metadata-v1-1.0.0.dar
   - ../../libs/splice/daml/dars/splice-api-token-holding-v1-1.0.0.dar

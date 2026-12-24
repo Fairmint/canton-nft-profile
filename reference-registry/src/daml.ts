@@ -213,6 +213,8 @@ export interface NftAllocation {
   allocation: { transferLegSides: TransferLegSide[] };
   lockedHolding: string | null;
   allocatedItem: string | null;
+  /** The items after the first; allocations made before 0.2.0 have none. */
+  furtherItems?: { lockedHolding: string; allocatedItem: string }[] | null;
 }
 
 /** The JSON API encoding of a `ChoiceContext` (`extraArgs.context`): `AnyValue` is a variant. */

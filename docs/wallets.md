@@ -184,6 +184,21 @@ Everything to show is in the `Holding` view's `meta.values`:
 4. **More attributes:** the document at `cip-133/nft-uri`, which should follow the ERC-721 metadata
    schema. If `cip-133/nft-content-hash` is set, it is the hash of that document's bytes, such as
    `sha256:` and 64 hex digits. Warn when it does not match.
+5. **Collection:** `cip-133/nft-collection-name`, with the registry beside it. Two registries can
+   use the same name, so group items by `instrumentId.admin` and the collection id in the instrument
+   id, never by the name. `cip-133/nft-collection-uri` is a document in the ERC-7572 schema.
+6. **Expiry:** `cip-133/nft-expires-at`, in UTC. Mark an item as expired from that time on. It is
+   still the user's, and can still be transferred or burned. An app that relies on the item compares
+   the value with the current time. The reader's `nftValidity` does this.
+7. **Royalty:** `cip-133/nft-royalty-bps`, in hundredths of a percent, and
+   `cip-133/nft-royalty-recipient`. Ignore both if one is missing or malformed. It is what the
+   registry asks for, and a venue decides whether it pays. To pay, a venue can add a transfer leg to
+   the same settlement.
+
+8. **Final content:** `cip-133/nft-content-final` is `true` if the registry never changes the item's
+   metadata again. Without it, the registry can.
+
+Items issued before version 0.2.0 of the reference never have the keys of 5 to 8.
 
 Keys under other prefixes are the registry's own, such as a seat count. Do not show the amount: it
 is always 1.
@@ -244,8 +259,8 @@ The parts of the view that matter:
   "meta": {
     "values": {
       "cip-133/nft-name": "Poster 1",
-      "nft-profile-reference/mode": "transferable",
-      "nft-profile-reference/revocable": "false"
+      "cip-133/nft-mode": "transferable",
+      "cip-133/nft-revocable": "false"
     }
   }
 }
@@ -255,12 +270,18 @@ The parts of the view that matter:
 - `availableActions` lists, for each action, the groups of parties that can take it together. Offer
   an action when the user's party alone is one of the groups. An account with a provider needs both
   parties.
-- After `executeBefore` the receiver can no longer accept. The receiver can still reject, and the
-  sender can still withdraw, which unlocks the item.
-- The view's `meta` shows what is offered: the item's `cip-133/nft-*` content, and under the
-  reference implementation's own prefix its mode and whether it is revocable. CIP-0133 defines no
-  key for these two, so another registry may not show them. Then look for them in the contract's own
-  fields, or tell the user that they are unknown.
+- After `executeBefore` the receiver can no longer accept, and the item is free again. The receiver
+  can still reject and the sender can still withdraw, which ends the instruction. Both fail while a
+  participant that sees the instruction has not vetted the package, so do not count on them: use a
+  short `executeBefore`.
+- The view's `meta` shows what is offered: all of the item's own `meta`, with `cip-133/nft-mode` and
+  `cip-133/nft-revocable`. These two keys are proposed for CIP-0133, so another registry may not set
+  them. Then look for the terms in the contract's own fields, or tell the user that they are
+  unknown. `readNftOfferTerms` in `nft-reader` reads them.
+- `transfer.meta` is the sender's text. It does not describe the item.
+
+If the offer shows no item at all, advise the user to decline. An outdated version of the reference
+shows none.
 
 Before the user accepts, say so if the item is revocable (the registry can take it back without the
 owner) or soulbound (the owner can never pass it on). A missing `revocable` means that the registry
@@ -420,6 +441,9 @@ Build the transfer. `inputHoldingCids` names exactly one holding, and the amount
 }
 ```
 
+Keep `executeBefore` short. If the receiver does not accept, the item is certain to be free only
+from then on.
+
 Ask the registry for its transfer factory, the contract that carries out transfers:
 
 ```http
@@ -506,17 +530,21 @@ seller's allocation. So before the user allocates the payment:
 1. Get the item's current holding from the seller or the venue, as a created event with its blob,
    and [verify it](#verify-an-item-that-someone-shows-you).
 2. Show the user the name and image from `holdingView`, and whether `nftView.revocable` is `true`.
-   The mode and `revocable` of an item never change, but its content can.
+   The mode and `revocable` of an item never change, but its content can, unless it is marked final.
 3. Prefer a holding that the seller has already allocated: its `lock` is set. In the reference, the
    registry cannot change the content of a locked item, unless the lock has an `expiresAt` that has
-   passed. If the allocation is withdrawn or cancelled, the item is unlocked and its content can
-   change again.
+   passed. The seller can still withdraw the allocation, let the registry change the content, and
+   allocate again, and the user's own allocations then settle for the changed item. So check once
+   more before the settlement, or prefer an allocation that is `committed` or an item whose content
+   is final.
+4. Set a settlement deadline on the user's allocations. Give each leg a random id: every participant
+   in the settlement sees it.
 
 The user also relies on the executor: the ledger does not stop it from settling the payment without
 the item. Show who the executors are.
 
-If the item is not locked yet, tell the user that the registry can still change its content before
-the settlement.
+If the item is not locked yet and its content is not final, tell the user that the registry can
+still change the content before the settlement.
 
 ## When a context is stale
 
@@ -546,7 +574,7 @@ contract:
 - **Use the disclosed contracts only from the registry's own server**, and do not base a decision on
   the `debug` fields, which nothing verifies.
 
-[TRUST-BOUNDARY.md](../TRUST-BOUNDARY.md) says what the ledger guarantees, what rests on the
+[TRUST-BOUNDARY.md](../TRUST-BOUNDARY.md) says which rules the ledger enforces, what rests on the
 registry and its operators, and what the registry server can get wrong.
 
 ## Verify an item that someone shows you
@@ -604,10 +632,20 @@ The `ExercisedEvent` in the answer has an `exerciseResult` with `holdingView`, `
 - the registry you expect is `holdingView.instrumentId.admin` and is among the signatories, with
   every operator you require;
 - the template id is one that the registry publishes;
-- the amount is 1, the owner is set and the instrument id has the form above.
+- the amount is 1, the owner is set and the instrument id has the form above;
+- the account's owner, and its provider if there is one, are among the signatories, if `revocable`
+  is `false`.
 
-[`src/evidence/public-fetch.ts`](../reference-registry/src/evidence/public-fetch.ts) makes the first
-and third check in TypeScript, and `publicFetchProblems` in `NftProfileUtils` in Daml.
+[`src/evidence/public-fetch.ts`](../reference-registry/src/evidence/public-fetch.ts) makes all of
+these checks but the second in TypeScript, and `publicFetchProblems` in `NftProfileUtils` in Daml.
+
+**This proves who owns the item, not who is showing it.** Anyone who was ever sent the created event
+can send it on. Before you let somebody in or grant something, make them prove that they are
+`holdingView.account.owner`, for example by signing a fresh challenge with that party's key.
+
+If the item is revocable and you rely on that, also ask the registry whether it has revoked the
+item. A revocation can be delayed (see
+[Whose participants an action needs](../TRUST-BOUNDARY.md#whose-participants-an-action-needs)).
 
 The verifier's participant needs the item's packages. The check fails if the contract is no longer
 active, it needs the participants of the item's signatories to be online, and those signatories see
@@ -668,7 +706,8 @@ the holdings it lost (`inputHoldingCids`) and gained (`outputHoldingCids`), and 
 
 The reason, if there is one, is under `splice.lfdecentralizedtrust.org/reason` in the `meta` of a
 transfer leg or of `extraArgs`. An event proves nothing by itself: anyone can write a template that
-emits one. Trust it only when the exercised contract is the registry's.
+emits one. On the registry's own contract it is the registry's statement. Record a change only if
+the holdings that the event names were created and archived in the same transaction.
 
 ## Example wallet
 

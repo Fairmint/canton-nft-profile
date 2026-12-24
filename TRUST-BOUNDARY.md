@@ -1,21 +1,22 @@
 # Trust boundary
 
-This document says which guarantees of the reference implementation the ledger enforces, which only
-the reference registry server upholds, and which rest on trust in the registry and its operators. It
+This document says which rules of the reference implementation the ledger enforces, which only the
+reference registry server upholds, and which rest on trust in the registry and its operators. It
 also says what a wallet and a verifier must check for themselves.
 
-It describes version 0.1.0 of `NftProfileReference-v01` and `NftProfileUtils-v01`, the interface
+It describes version 0.2.1 of `NftProfileReference-v01` and `NftProfileUtils-v01`, the interface
 package `fairmint-placeholder-splice-api-token-non-fungible-v1` 0.0.1, and the server in
 [`reference-registry/`](reference-registry/README.md). It adds no requirement to the profile
 ([CIP-0133](https://github.com/canton-foundation/cips/blob/main/cip-0133/cip-0133.md)). Each claim
 names the template, choice or function that makes it true, so you can check it. The code is the
-authority.
+authority. This is a description of that code, not a warranty.
 
 - [Summary](#summary)
 - [Parties and terms](#parties-and-terms)
 - [Who signs what](#who-signs-what)
 - [Who may act](#who-may-act)
 - [What the ledger enforces](#what-the-ledger-enforces)
+- [Whose participants an action needs](#whose-participants-an-action-needs)
 - [Changing the rules and the operators](#changing-the-rules-and-the-operators)
 - [What only the registry server upholds](#what-only-the-registry-server-upholds)
 - [Off-path creation](#off-path-creation)
@@ -44,10 +45,13 @@ outside this package's choices:
   account.
 - An item's content. The registry can replace the `meta` of any unlocked item.
 - Uniqueness in a collection that does not enforce it on the ledger.
-- Availability. An item cannot move while a participant that must confirm for one of its operators
-  is down. A pre-approved mint or transfer also needs the participants of the receiving account's
-  parties. While one of those is down, the registry or the sender can still make an offer, by naming
-  no pre-approval.
+- Availability. Each transaction on an item uses the registry's rules contract, and the participants
+  of the registry and the operators confirm it. If one of them is down, or the registry does not
+  provide the contract, an item cannot move, whatever its mode.
+
+**Other parties can also hold up an action.** The participant of an item's owner, of a transfer's
+sender or receiver, or of an allocation's executors can do so for the contracts these parties sign
+or see. See [Whose participants an action needs](#whose-participants-an-action-needs).
 
 **The registry server proves nothing.** Its answers are statements of whoever runs it. A wrong
 answer can hide an item or make a transaction fail. It cannot move an item, if the wallet checks the
@@ -100,6 +104,7 @@ All templates are in
 | `NftAllocation`             | the registry, the operators, the authorizer account's parties                                      | the settlement's executors     |
 | `NftAllocatedItem`          | the registry, the operators                                                                        | the sender account's parties   |
 | `NftSettlementBatch`        | the registry, the operators                                                                        |                                |
+| `NftRevokedLock`            | the registry, the operators                                                                        |                                |
 
 `holdingCustodians` computes the signatories of `NftHolding`.
 
@@ -123,6 +128,7 @@ A transfer instruction shows its receiver the item before the receiver accepts, 
 | `NftCollection_ReplaceOperators`, `NftHolding_ReplaceOperators`             | the registry, every operator that signs the contract, and every new one    |
 | `NftHolding_Revoke`                                                         | the registry                                                               |
 | `NftTransferInstruction_RevokeLockedItem`, `NftAllocation_RevokeLockedItem` | the registry                                                               |
+| `NftRevokedLock_Close`                                                      | the registry                                                               |
 | `NftHolding_UpdateContent`                                                  | the registry                                                               |
 | `NftTransferInstruction_Expire`                                             | the registry                                                               |
 | `TransferFactory_Transfer` (V2, and V1 through it)                          | the sender account's parties, and optionally the receiver account's        |
@@ -130,6 +136,7 @@ A transfer instruction shows its receiver the item before the receiver accepts, 
 | `TransferInstruction_Withdraw`                                              | the sender account's parties (the registry, for a mint offer)              |
 | `NftPreapproval_Accept`                                                     | the registry                                                               |
 | `NftPreapproval_Cancel`                                                     | any one of the receiving account's parties                                 |
+| `NftPreapproval_Dismiss`                                                    | the registry                                                               |
 | `AllocationFactory_Allocate`                                                | the authorizer account's parties                                           |
 | `SettlementFactory_SettleBatch`                                             | the settlement's executors                                                 |
 | `Allocation_Settle`                                                         | the registry and the executors                                             |
@@ -160,36 +167,44 @@ The limits of each choice:
   can also exercise it directly. That uses up token ids without issuing anything, and cannot weaken
   uniqueness.
 - **`NftHolding_Revoke`** applies only to an item issued with `revocable = Some True`, and needs a
-  reason. For a locked item it must name the transfer or allocation, whose `RevokeLockedItem` choice
-  then ends both together.
+  reason. If it names the transfer or allocation that a locked item is locked for, that ends with
+  the item. If it names none, only the item is archived, and an `NftRevokedLock` records that.
+  `NftRevokedLock_Close` uses the record once, to end the transfer or allocation of exactly that
+  item and release any other items of the allocation. It is refused if the item was not issued as
+  revocable, so a false record cannot end the transfer or allocation of any other item. Before the
+  lock's deadline it must name the transfer or allocation, which cannot end without it. Until the
+  registry does, an allocation with a revoked item cannot be withdrawn, cancelled or settled. Its
+  other items are free at its deadline.
 - **`NftHolding_UpdateContent`** replaces `meta` and keeps the instrument id, account and `Nft`
-  view. It needs a reason. It is refused while the holding is locked. An allocation lock whose
-  deadline has passed counts as unlocked (`isUnlocked`) and is dropped.
+  view. It needs a reason. It is refused while the holding is locked. A lock whose deadline has
+  passed counts as unlocked (`isUnlocked`) and is dropped.
 - **`TransferFactory_Transfer`** takes one unlocked input holding of amount `1.0`, under the rules'
   operators. The receiver is another account. A soulbound item may only go to the burn account. A
   burn needs `burnsAccepted`, and only the sender's parties may be its actors.
-- **`TransferInstruction_Accept`** works only before `executeBefore`. Reject and withdraw work at
-  any time.
+- **`TransferInstruction_Accept`** works only before `executeBefore`. Reject and withdraw have no
+  deadline. Before `executeBefore` they return the item, unlocked, to its sender. From then on the
+  item is already free, and they only end the instruction.
 - **`NftTransferInstruction_Expire`** works from `executeBefore` on, so it never overlaps with
-  accepting. It returns the item, unlocked, to its sender. For a mint offer it issues nothing.
-- **`AllocationFactory_Allocate`** sends at most one item, which must be transferable, unlocked and
-  under the rules' operators. The other side of each leg must be another regular account, so no leg
-  mints or burns. Iterated settlement is not supported. The `createdAt` of an allocation is the time
-  its authorizer gave. The ledger checks only that it is not in the future.
+  accepting. It ends the instruction. For a mint offer it issues nothing.
+- **`AllocationFactory_Allocate`** sends any number of items, each on its own leg. Each must be
+  transferable, unlocked and under the rules' operators. The other side of each leg must be another
+  regular account, so no leg mints or burns. Iterated settlement is not supported. The `createdAt`
+  of an allocation is the time its authorizer gave. The ledger checks only that it is not in the
+  future.
 - **`SettlementFactory_SettleBatch`** accepts only this registry's `NftAllocation` contracts, under
   the rules' operators. Splice's `fetchAndValidateAllocations`, from the pinned
   `splice-token-standard-utils-2.0.0` DAR, first checks that every allocation names the batch's
   settlement and this registry, and that together they cover exactly the sides of the batch's
-  transfer legs: none missing, none extra.
+  transfer legs: none missing, none extra. A batch without a leg is refused.
 - **`Allocation_Settle`** runs only inside `SettlementFactory_SettleBatch`, before the settlement
   deadline if there is one.
 - **`Allocation_Withdraw`** is refused for a `committed` allocation until its deadline has passed.
-  Withdraw and cancel unlock the sent item, unless its lock has already expired.
+  Withdraw and cancel unlock the sent items, unless their locks have already expired.
 
 ## What the ledger enforces
 
-The guarantees below hold for contracts of this package signed by the registry and operators you
-trust, with at least one operator independent of the registry. Without one, see
+The rules below hold for contracts of this package signed by the registry and operators you trust,
+with at least one operator independent of the registry. Without one, see
 [No independent operator](#no-independent-operator).
 
 - **Consent.** No choice of the package puts an item into an account whose parties did not consent:
@@ -210,8 +225,8 @@ trust, with at least one operator independent of the registry. Without one, see
   things, revocable or not unless stated:
   - revoke it, only if it is revocable;
   - replace its `meta` while it is unlocked (`NftHolding_UpdateContent`);
-  - unlock it to its owner once the transfer it is locked for has lapsed
-    (`NftTransferInstruction_Expire`);
+  - unlock it to its owner once the transfer it is locked for has lapsed, if that transfer was
+    opened before 0.2.0 (`NftTransferInstruction_Expire`);
   - complete the transfer it is locked for, which its owner opened, if the receiver has pre-approved
     transfers (`NftPreapproval_Accept`).
 
@@ -225,12 +240,11 @@ trust, with at least one operator independent of the registry. Without one, see
 - **An item moves only under the operators that signed it.** The factories refuse a holding whose
   operators differ from the rules'.
 - **The receiver gets the item it was shown.** Accepting a transfer fails if the locked holding is
-  not the `item` of the instruction. A transfer created by version 0.0.2 has no `item`: its receiver
-  sees only the instrument id on the ledger. This holds for transfers and mint offers, not for a
-  settlement: an allocation that receives an item (a receipt allocation) names only the instrument
-  id. The ledger shows the buyer neither the item nor the seller's allocation, and the settlement
-  delivers the item with the content it had when the seller allocated it. The registry can change
-  the content until then. A buyer checks the item itself before it commits its payment (see
+  not the `item` of the instruction. This holds for transfers and mint offers, not for a settlement:
+  an allocation that receives an item (a receipt allocation) names only the instrument id. The
+  ledger shows the buyer neither the item nor the seller's allocation, and the settlement delivers
+  the item with the content it had when the seller allocated it. The registry can change the content
+  until then. A buyer checks the item itself before it commits its payment (see
   [Pay for an item](docs/wallets.md#pay-for-an-item)).
 - **Uniqueness.** A collection's uniqueness is declared once and never changes. In an enforced
   collection, `NftCollection` records every token id issued, and no id is issued twice through the
@@ -250,7 +264,9 @@ trust, with at least one operator independent of the registry. Without one, see
   `EventLog_HoldingsChange`. A transfer between two accounts emits two, one per account. The event
   is exercised on the factory itself, or on the rules that the context or `rulesCid` names, which
   may be rules the registry created alone. Splice's event helper skips an account with no owner, and
-  every holding of this package has one.
+  every holding of this package has one. The registry can also exercise the event on its rules with
+  anything it likes, so an event is its statement. The holdings created and archived in the same
+  transaction are the evidence.
 - **Deadlines, not the current time.** No choice of this package reads the current ledger time. It
   only compares the ledger time with a deadline. So these checks do not limit how long before
   submission a transaction may be prepared and signed, up to the deadline itself. Other limits of
@@ -258,20 +274,19 @@ trust, with at least one operator independent of the registry. Without one, see
 
 ### Locks
 
-| Item locked by                        | Until                                                                                                                                                                                                                   |
-| ------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| a pending transfer                    | the receiver accepts (before `executeBefore`) or rejects, the registry accepts it with the receiver's pre-approval (before `executeBefore`), the sender withdraws, or the registry expires it (from `executeBefore` on) |
-| an allocation with a deadline         | it settles, is withdrawn or cancelled, or the deadline passes. A `committed` one cannot be withdrawn before the deadline                                                                                                |
-| an allocation without a deadline      | it settles, is withdrawn or cancelled                                                                                                                                                                                   |
-| a `committed` one, without a deadline | the executors settle or cancel it. Neither the owner nor the registry can ever end it, except by revoking a revocable item. **A wallet warns before it signs one**                                                      |
+| Item locked by                        | Until                                                                                                                                                              |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| a pending transfer                    | the receiver accepts or rejects, the registry accepts it with the receiver's pre-approval, the sender withdraws, or `executeBefore` passes                         |
+| an allocation with a deadline         | it settles, is withdrawn or cancelled, or the deadline passes. A `committed` one cannot be withdrawn before the deadline                                           |
+| an allocation without a deadline      | it settles, is withdrawn or cancelled                                                                                                                              |
+| a `committed` one, without a deadline | the executors settle or cancel it. Neither the owner nor the registry can ever end it, except by revoking a revocable item. **A wallet warns before it signs one** |
 
-- Revoking a locked item ends its instruction or allocation in the same transaction.
-- `executeBefore` has no upper limit. Until it, the registry cannot expire the transfer, so a
-  distant one can keep an item locked, and its content unchangeable, for as long as sender and
-  receiver want.
-- A pending transfer's lock carries no expiry in the holding view, also after `executeBefore`.
-- An allocation lock expires at the settlement deadline. After it the item is free, the allocation
-  can no longer settle, and ending the allocation leaves the item as it is.
+- The lock's expiry in the holding view is the deadline. After it the item is free, the transfer or
+  allocation can no longer complete, and ending it leaves the item as it is.
+- `executeBefore` has no upper limit. A distant one can keep an item locked, and its content
+  unchangeable, for as long as sender and receiver want.
+- A transfer opened before 0.2.0 has a lock without expiry. Its item stays locked until the receiver
+  rejects, the sender withdraws, or, from `executeBefore` on, the registry expires it.
 - A lock with only a relative deadline counts as locked (`isUnlocked`).
 
 ### A pre-approval and later versions
@@ -314,6 +329,36 @@ authorizer's. The rest is lost. The registry alone can directly:
 
 Operators that the registry controls give no more protection than none.
 
+## Whose participants an action needs
+
+Canton confirms a transaction with the participants of the signatories of each contract that it
+uses. It also requires that the participants of everyone who sees those contracts have vetted this
+package. A participant can withdraw its vetting at any time. So an action needs more than the
+parties that may request it:
+
+| Action                                               | While this participant is offline, the action fails | While this participant has not vetted the package, the action fails |
+| ---------------------------------------------------- | --------------------------------------------------- | ------------------------------------------------------------------- |
+| Any action on an item                                | the registry's, an operator's                       | the registry's, an operator's, the owner's                          |
+| Revoke an unlocked item                              |                                                     | the owner's                                                         |
+| Revoke a locked item alone                           |                                                     | the owner's                                                         |
+| Revoke a locked item with its transfer or allocation | the owner's                                         | the owner's, the receiver's or the executors'                       |
+| Change the content of an item that is not revocable  | the owner's                                         | the owner's                                                         |
+| Reject, withdraw or expire a transfer                | the sender's                                        | the sender's, the receiver's                                        |
+| Withdraw or cancel an allocation                     | the authorizer's                                    | the authorizer's, the executors'                                    |
+| Accept a transfer                                    | the sender's                                        | the sender's, the receiver's                                        |
+| Settle                                               | that of each allocation's authorizer                | that of each allocation's authorizer, the executors'                |
+| Issue or transfer with a pre-approval                | also the receiver's                                 | also the receiver's                                                 |
+
+An account's provider counts like its owner. What follows from the table:
+
+- **A revocable item is not always revocable at once.** While the participant of its owner has not
+  vetted the package, no code can end the item. Until then the item still verifies. A verifier that
+  relies on revocation also asks the registry which items it has revoked.
+- **A deadline frees an item, a request may not.** If the receiver of a transfer or an executor of
+  an allocation has withdrawn its vetting, the sender cannot withdraw. The item is free again at the
+  deadline. An allocation without a deadline has none, so its item can stay locked. Wallets set a
+  short `executeBefore`, and always a settlement deadline.
+
 ## Changing the rules and the operators
 
 **Setting up.** `NftRulesProposal` creates the rules once every proposed operator has approved. The
@@ -353,7 +398,11 @@ cannot go to none.
 3. Move every item (`NftHolding_ReplaceOperators`). Until then, its transfer, burn and allocation
    are refused. A locked item is refused until its transfer or allocation ends or its lock expires,
    and [Locks](#locks) says who can end them. Usually that is not the registry, so a holder can keep
-   its own item from being moved for as long as it likes.
+   its own item from being moved for as long as it likes, with a distant deadline or none.
+
+Before it signs, a new operator ends every `NftRulesProposal` of this registry that it has approved,
+as in [setting up](#changing-the-rules-and-the-operators). Otherwise that proposal can still give
+the registry a second rules contract with the same operators.
 
 What happens to open contracts:
 
@@ -440,7 +489,8 @@ or a changed one, can answer differently:
     knows, more than one input, an input that no leg names and a soulbound input. It does not check
     the input's lock or account, or that the other side differs from the authorizer.
   - The settlement factory refuses allocations of mixed operator sets and an allocation named twice.
-  - A request may name at most 100 allocations or items. The ledger has no such limit.
+  - A request may name at most 100 allocations or items, and the allocations of a settlement may
+    send at most 100 items together. The ledger has no such limit.
   - None checks actors, requested times or deadlines. So the server can return a factory for a
     transaction the ledger will refuse.
   - Refusing items of a withheld collection is server policy with no ledger counterpart.
@@ -529,7 +579,8 @@ implements `Nft` computes them however it likes. `publicFetchProblems`
 in TypeScript) passes an item when:
 
 - `instrumentId.admin` is the expected registry,
-- every required party signed it, and
+- every required party signed it,
+- the account's parties signed it, if it declares `revocable = Some False`, and
 - it is a conforming item: amount `1.0`, an owner, a conforming instrument id and valid `meta`.
 
 The verifier sets the expected registry and the required parties itself (`EXPECTED_ADMIN_PARTY`,
@@ -564,8 +615,11 @@ versions it checked are the ones that run.
 
 `publicFetchProblems` does not check the following. A verifier adds these checks itself:
 
-- **Custody.** For an item whose `revocable` is not `Some True`, check that every party of the
-  account (the owner, and the provider if there is one) is among the signatories.
+- **Who is presenting it.** Anyone who was ever sent the created event can present it again. An app
+  that grants something to the holder also makes the presenter prove that it is `account.owner`, for
+  example by signing a fresh challenge.
+- **Custody without a claim.** An item with `revocable = None` says nothing about custody. The
+  signatories show whether its owner signed it.
 - **The collection.** Every item issued through `NftRules_OfferMint` belongs to a collection
   declared in the rules (`NftRules.collections`) and declares that collection's uniqueness.
   `NftHolding`'s own `ensure` clause does not check this, so a holding created directly need not.
@@ -591,13 +645,13 @@ An item's instrument id is `{ admin, id }`, where `id` is `cip-133/id:nft/<colle
 (`nftInstrumentIdText`, `parseNftInstrumentIdText`). A collection id is non-empty and has no `/`. A
 token id is non-empty and may contain `/`. The registry assigns the id.
 
-**What the ledger guarantees for an item of this package:**
+**What the ledger enforces for an item of this package:**
 
 - `instrumentId.admin` is the contract's `admin`, which signed it (`holdingProblems`).
 - The id has the conforming form (`nftHoldingProblems`).
 - In an enforced collection, the id is never issued twice through the rules.
 
-**What it does not guarantee:**
+**What it does not enforce:**
 
 - The CIP forbids two active holdings of one instrument, and any reissue, in every collection. The
   ledger enforces that only for `NftUniqueness_Enforced`. Under `NftUniqueness_Policy` it is an
@@ -692,11 +746,11 @@ each route returns is in
   Its `mintItem` (a mint offer) or `item` (a transfer) shows the item's mode, uniqueness,
   `revocable` and content. An item with `revocable = Some True` is in the registry's custody.
 - A wallet that knows only the token-standard interfaces finds part of that in the instruction
-  view's `meta`: the item's `cip-133/nft-*` keys, `nft-profile-reference/mode` (`transferable` or
-  `soulbound`) and `nft-profile-reference/revocable` (`true` or `false`, absent if the item makes no
-  claim). The last two keys belong to this package, not to the CIP. If the mode is absent, as in a
-  transfer that version 0.0.2 created, the wallet knows nothing about it. The view comes from the
-  template's code, so it is only as good as the `templateId` check.
+  view's `meta`: the item's `cip-133/nft-*` keys, `cip-133/nft-mode` (`transferable` or `soulbound`)
+  and `cip-133/nft-revocable` (`true` or `false`, absent if the item makes no claim). The last two
+  describe an offer and are never set on an item. If the mode is absent, the wallet knows nothing
+  about it. The view comes from the template's code, so it is only as good as the `templateId`
+  check.
 
 ## What a wallet and a verifier must trust
 
@@ -721,12 +775,32 @@ A wallet and a verifier need not trust other holders, the server's debug fields,
   issue under rules with no operators ([Off-path creation](#off-path-creation)).
 - Uniqueness holds on the ledger only in an enforced collection, and only for issuance through the
   rules ([Lookup by id](#lookup-by-id)).
-- The registry cannot promise on the ledger that content is final. Content at a URI in `meta` is
-  off-ledger, and `cip-133/nft-content-hash` covers its bytes only when the registry sets it.
+- An item with `cip-133/nft-content-final` keeps its `meta`: `NftHolding_UpdateContent` refuses
+  every change. Version 0.1.0 refuses to use an item with this key at all. The signatories of an
+  item can still replace it outside the choices ([Off-path creation](#off-path-creation)). Content
+  at a URI in `meta` is off-ledger, and `cip-133/nft-content-hash` covers its bytes only when the
+  registry sets it.
+- An expiry (`cip-133/nft-expires-at`) and a royalty (`cip-133/nft-royalty-*`) are content. The
+  ledger checks only their format, in `nftMetaProblems`. No choice refuses an expired item or a
+  transfer that pays no royalty, and the registry can change both on an unlocked item without its
+  owner, unless its content is final.
+- A collection name is not unique. Only the registry party and the collection id in the instrument
+  id identify a collection.
 - An operator that is gone for good cannot be replaced, and its items are frozen
   ([Changing the rules and the operators](#changing-the-rules-and-the-operators)).
-- A `committed` allocation without a deadline locks its item for as long as its executors want
+- A `committed` allocation without a deadline locks its items for as long as its executors want
   ([Locks](#locks)).
+- The participants of an item's owner and of its counterparties can hold up a revocation, a
+  withdrawal or a content change
+  ([Whose participants an action needs](#whose-participants-an-action-needs)).
+- The record of an enforced collection holds every id and is part of each transaction that issues,
+  so the size limit of a transaction limits the collection
+  ([issuing.md](docs/issuing.md#choose-how-uniqueness-is-upheld)).
+- Anyone who has received the rules contract can create allocations that receive items, also items
+  that do not exist. The registry and the operators sign them. They move nothing, but they take up
+  storage. The registry can cancel one after its deadline. Limit requests at your server.
+- A settlement batch shows its contract ids and leg ids to every participant in it, but no parties,
+  items or prices. Use random leg ids, and settle unrelated trades in separate batches.
 - A verification with `Nft_PublicFetch` holds only while the contract is active, and is visible to
   the item's signatories.
 - The server authenticates no caller and assumes one synchronizer. On a participant without paging

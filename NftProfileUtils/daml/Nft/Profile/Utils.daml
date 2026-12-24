@@ -26,8 +26,20 @@ module Nft.Profile.Utils
   , nftUriKey
   , nftContentHashKey
   , nftConfidentialityRefKey
+  , nftCollectionNameKey
+  , nftCollectionUriKey
+  , nftExpiresAtKey
+  , nftRoyaltyBpsKey
+  , nftRoyaltyRecipientKey
+  , nftContentFinalKey
   , definedNftMetaKeys
+  , nftModeKey
+  , nftRevocableKey
+  , nftInstructionMeta
   , nftMetaProblems
+  , accountKeyProblems
+  , parseNftExpiresAt
+  , parseNftRoyaltyBps
 
     -- * Holdings (sections 3 and 4)
   , nftHoldingProblems
@@ -47,6 +59,7 @@ module Nft.Profile.Utils
   ) where
 
 import DA.Action (unless)
+import DA.Date (datetime, monthDayCount)
 import DA.List (dedup, sort)
 import DA.Optional (fromOptional, isNone, isSome)
 import DA.Text qualified as T
@@ -171,6 +184,36 @@ nftContentHashKey = profileNamespace <> "nft-content-hash"
 nftConfidentialityRefKey : Text
 nftConfidentialityRefKey = profileNamespace <> "nft-confidentiality-ref"
 
+-- | Optional. Display name of the item's collection. The collection itself is
+-- identified by the instrument id, never by this name.
+nftCollectionNameKey : Text
+nftCollectionNameKey = profileNamespace <> "nft-collection-name"
+
+-- | Optional. URI of a metadata document for the collection (ERC-7572 schema
+-- recommended).
+nftCollectionUriKey : Text
+nftCollectionUriKey = profileNamespace <> "nft-collection-uri"
+
+-- | Optional. The time from which the item is no longer valid, as
+-- `YYYY-MM-DDThh:mm:ssZ`. Informational: no choice reads it, so an app that
+-- relies on the item compares it with the time itself.
+nftExpiresAtKey : Text
+nftExpiresAtKey = profileNamespace <> "nft-expires-at"
+
+-- | Optional, with `nftRoyaltyRecipientKey`. The royalty asked for on a resale,
+-- in basis points of the price. Advisory: no choice collects or requires it.
+nftRoyaltyBpsKey : Text
+nftRoyaltyBpsKey = profileNamespace <> "nft-royalty-bps"
+
+-- | Optional, with `nftRoyaltyBpsKey`. The party the royalty is meant for.
+nftRoyaltyRecipientKey : Text
+nftRoyaltyRecipientKey = profileNamespace <> "nft-royalty-recipient"
+
+-- | Optional. `true` if the item's `meta` is final: the registry never changes it
+-- again. `contentChangeProblems` refuses a change of it.
+nftContentFinalKey : Text
+nftContentFinalKey = profileNamespace <> "nft-content-final"
+
 -- | The `cip-133/nft-*` keys this version of the profile defines.
 definedNftMetaKeys : [Text]
 definedNftMetaKeys =
@@ -180,23 +223,66 @@ definedNftMetaKeys =
   , nftUriKey
   , nftContentHashKey
   , nftConfidentialityRefKey
+  , nftCollectionNameKey
+  , nftCollectionUriKey
+  , nftExpiresAtKey
+  , nftRoyaltyBpsKey
+  , nftRoyaltyRecipientKey
+  , nftContentFinalKey
   ]
+
+-- | In the `meta` of a transfer instruction's view only: the item's mode,
+-- `transferable` or `soulbound` (section 6). A holding does not carry it: its
+-- `Nft` view has the mode.
+nftModeKey : Text
+nftModeKey = profileNamespace <> "nft-mode"
+
+-- | In the `meta` of a transfer instruction's view only: the item's `revocable`,
+-- `true` or `false`, left out if the item makes no claim (section 6).
+nftRevocableKey : Text
+nftRevocableKey = profileNamespace <> "nft-revocable"
+
+-- | What the view of a transfer instruction shows of its item, so that a wallet
+-- can show the item before its receiver accepts it (section 6): the item's
+-- `meta`, its mode and its `revocable`.
+nftInstructionMeta : Metadata -> NftView -> Metadata
+nftInstructionMeta itemMeta nft = Metadata with
+  values = TextMap.union
+    (TextMap.fromList $
+      [ (nftModeKey, case nft.mode of
+          NftMode_Transferable -> "transferable"
+          NftMode_Soulbound -> "soulbound") ] <>
+      [ (nftRevocableKey, if revocable then "true" else "false")
+      | Some revocable <- [nft.revocable] ])
+    itemMeta.values
 
 -- | Problems with a holding's `meta` under section 7: the name is required,
 -- the defined keys are non-empty (except the description, which is free text),
--- the content hash is well formed, and no undefined `cip-133/nft-*` key is
--- written (they are reserved for later versions of the profile). Keys under
--- other prefixes are not checked.
+-- and the content hash, the expiry, the royalty and the final mark are well formed. Any other
+-- key is accepted, also a `cip-133/nft-*` key that this version does not know,
+-- except the two keys that describe an offer. An
+-- expiry in the past is no problem: an expired item stays a conforming holding.
 nftMetaProblems : Metadata -> [Text]
 nftMetaProblems (Metadata values) =
     [ "meta: " <> nftNameKey <> " is required" | isNone (TextMap.lookup nftNameKey values) ] <>
     [ "meta: " <> key <> " must be non-empty"
     | (key, value) <- TextMap.toList values, key `elem` definedNftMetaKeys, key /= nftDescriptionKey, T.isEmpty value ] <>
-    [ "meta: " <> key <> " is reserved for later versions of the profile"
-    | (key, _) <- TextMap.toList values
-    , T.isPrefixOf (profileNamespace <> "nft-") key
-    , key `notElem` definedNftMetaKeys ] <>
-    optional [] contentHashProblems (TextMap.lookup nftContentHashKey values)
+    optional [] contentHashProblems (TextMap.lookup nftContentHashKey values) <>
+    optional [] expiresAtProblems (TextMap.lookup nftExpiresAtKey values) <>
+    royaltyProblems (TextMap.lookup nftRoyaltyBpsKey values) (TextMap.lookup nftRoyaltyRecipientKey values) <>
+    [ "meta: " <> nftContentFinalKey <> " must be true, or left out"
+    | Some value <- [TextMap.lookup nftContentFinalKey values], value /= "true" ] <>
+    [ "meta: " <> key <> " describes an offer and is not set on an item"
+    | key <- [nftModeKey, nftRevocableKey], isSome (TextMap.lookup key values) ]
+
+-- | Problems with new content, checked when an item is issued and when its
+-- content changes, and not on an item that already exists: `cip-112/account.*`
+-- keys, which show a wallet of the first token standard an account that is not
+-- the item's.
+accountKeyProblems : Metadata -> [Text]
+accountKeyProblems (Metadata values) =
+  [ "meta: " <> key <> " is reserved for the account in the token standard's V1 views"
+  | (key, _) <- TextMap.toList values, "cip-112/account" `T.isPrefixOf` key ]
 
 contentHashProblems : Text -> [Text]
 contentHashProblems value =
@@ -208,6 +294,61 @@ contentHashProblems value =
        || (algorithm == "sha256" && T.length hex /= 64)
      then [problem]
      else []
+
+expiresAtProblems : Text -> [Text]
+expiresAtProblems value =
+  [ "meta: " <> nftExpiresAtKey <> " must be a UTC time, such as 2027-01-31T23:59:59Z"
+  | isNone (parseNftExpiresAt value) ]
+
+royaltyProblems : Optional Text -> Optional Text -> [Text]
+royaltyProblems bps recipient =
+  [ "meta: " <> nftRoyaltyBpsKey <> " and " <> nftRoyaltyRecipientKey <> " must be set together"
+  | isSome bps /= isSome recipient ] <>
+  [ "meta: " <> nftRoyaltyBpsKey <> " must be a whole number from 1 to 10000"
+  | Some value <- [bps], isNone (parseNftRoyaltyBps value) ] <>
+  [ "meta: " <> nftRoyaltyRecipientKey <> " must be a party id"
+  | Some value <- [recipient], isNone (partyFromText value) ]
+
+-- | The time in a `cip-133/nft-expires-at` value, if it has exactly the form
+-- `YYYY-MM-DDThh:mm:ssZ` and names a real date and time. The item is valid
+-- before it and expired from it on.
+parseNftExpiresAt : Text -> Optional Time
+parseNftExpiresAt value = do
+  dateAndTime <- T.stripSuffix "Z" value
+  (dateText, timeText) <- splitOnFirst "T" dateAndTime
+  (year, month, day) <- threeNumbers "-" (4, 2, 2) dateText
+  (hour, minute, second) <- threeNumbers ":" (2, 2, 2) timeText
+  if year >= 1 && month >= 1 && month <= 12
+       && day >= 1 && day <= monthDayCount year (toEnum (month - 1))
+       && hour <= 23 && minute <= 59 && second <= 59
+    then Some (datetime year (toEnum (month - 1)) day hour minute second)
+    else None
+
+-- | The basis points in a `cip-133/nft-royalty-bps` value: 1 to 10000, in
+-- decimal digits with no leading zero.
+parseNftRoyaltyBps : Text -> Optional Int
+parseNftRoyaltyBps value = do
+  bps <- digits (T.length value) value
+  if T.length value <= 5 && bps >= 1 && bps <= 10000 && not ("0" `T.isPrefixOf` value)
+    then Some bps
+    else None
+
+-- | Three unsigned numbers of fixed widths around a separator.
+threeNumbers : Text -> (Int, Int, Int) -> Text -> Optional (Int, Int, Int)
+threeNumbers separator (widthA, widthB, widthC) text = case T.splitOn separator text of
+  [a, b, c] -> do
+    numberA <- digits widthA a
+    numberB <- digits widthB b
+    numberC <- digits widthC c
+    Some (numberA, numberB, numberC)
+  _ -> None
+
+-- | An unsigned number of exactly this many decimal digits.
+digits : Int -> Text -> Optional Int
+digits width text =
+  if T.length text == width && all (`elem` T.explode "0123456789") (T.explode text)
+    then T.parseInt text
+    else None
 
 
 -- Holdings
@@ -241,10 +382,12 @@ transferPreservesProblems (before, nftBefore) (after, nftAfter) =
 
 -- | What a content change MUST keep (section 7): the instrument id, mode,
 -- uniqueness, `revocable`, `supersedes` and account, and the holding before it
--- MUST be unlocked.
+-- MUST be unlocked. A final item's `meta` does not change either.
 contentChangeProblems : (HoldingView, NftView) -> (HoldingView, NftView) -> [Text]
 contentChangeProblems (before, nftBefore) (after, nftAfter) =
   [ "lock: the content of a locked holding cannot change" | isSome before.lock ] <>
+  [ "meta: the item's content is final (" <> nftContentFinalKey <> ")"
+  | isSome (TextMap.lookup nftContentFinalKey before.meta.values), before.meta /= after.meta ] <>
   [ "lock: a content change must not lock the holding" | isSome after.lock ] <>
   [ "instrumentId: must not change" | before.instrumentId /= after.instrumentId ] <>
   [ "account: must not change" | before.account /= after.account ] <>
@@ -252,7 +395,8 @@ contentChangeProblems (before, nftBefore) (after, nftAfter) =
   [ "mode: must not change" | nftBefore.mode /= nftAfter.mode ] <>
   [ "uniqueness: must not change" | nftBefore.uniqueness /= nftAfter.uniqueness ] <>
   [ "revocable: must not change" | nftBefore.revocable /= nftAfter.revocable ] <>
-  [ "supersedes: must not change" | nftBefore.supersedes /= nftAfter.supersedes ]
+  [ "supersedes: must not change" | nftBefore.supersedes /= nftAfter.supersedes ] <>
+  accountKeyProblems after.meta
 
 
 -- Verification
@@ -261,7 +405,8 @@ contentChangeProblems (before, nftBefore) (after, nftAfter) =
 -- | Problems a verifier finds in the result of `Nft_PublicFetch` (section 3,
 -- "Verification"): the item's registry is the expected one and signed the
 -- holding, every other party the verifier requires (typically the operator
--- parties the registry publishes) signed it too, and the holding conforms.
+-- parties the registry publishes) signed it too, the owner signed it if it is
+-- declared not revocable (section 6), and the holding conforms.
 -- The registry's signature is always required: `Holding` and `Nft` are open
 -- interfaces, so anyone can write a template whose views name a registry.
 publicFetchProblems : Party -> [Party] -> Nft_PublicFetchResult -> [Text]
@@ -270,6 +415,9 @@ publicFetchProblems expectedAdmin requiredSignatories result =
   | result.holdingView.instrumentId.admin /= expectedAdmin ] <>
   [ "signatories: " <> show party <> " did not sign the holding"
   | party <- dedup (expectedAdmin :: requiredSignatories), party `notElem` result.signatories ] <>
+  [ "signatories: the owner did not sign an item declared not revocable"
+  | result.nftView.revocable == Some False
+  , Some owner <- [result.holdingView.account.owner], owner `notElem` result.signatories ] <>
   nftHoldingProblems result.holdingView
 
 

@@ -663,7 +663,45 @@ describe('allocations', () => {
     await rejects(
       registry(ledger()).allocationFactory(allocationRequest(['h-free'], [instrumentIdText('posters', '1')]), true),
       400,
-      "choiceArguments.inputHoldingCids: the holding is not the sent instrument in the authorizer's account"
+      "choiceArguments.inputHoldingCids: the holding is not a sent instrument in the authorizer's account"
+    );
+  });
+
+  it('allocation factory: takes several items, and refuses more holdings than items or a soulbound one', async () => {
+    const items = new FakeLedger([
+      rules('rules-1'),
+      holding('h-1', ALICE, 'posters', '1', TRANSFERABLE),
+      holding('h-2', ALICE, 'posters', '2', TRANSFERABLE),
+      holding('h-cert', ALICE, 'certificates', 'c1', SOULBOUND),
+    ]);
+    const legs = [instrumentIdText('posters', '1'), instrumentIdText('posters', '2')];
+    const result = await registry(items).allocationFactory(allocationRequest(['h-1', 'h-2'], legs), true);
+    assert.equal(result.factoryId, 'rules-1');
+    await rejects(registry(items).allocationFactory(allocationRequest(['h-1', 'h-2', 'h-1'], legs), true), 400);
+    await rejects(
+      registry(items).allocationFactory(
+        allocationRequest(['h-1', 'h-cert'], [...legs, instrumentIdText('certificates', 'c1')]),
+        true
+      ),
+      400
+    );
+  });
+
+  it('discloses every item of an allocation that sends several', async () => {
+    const several = allocation('alloc-several', 'h-1', 'item-1');
+    several.payload.furtherItems = [{ lockedHolding: 'h-2', allocatedItem: 'item-2' }];
+    const items = new FakeLedger([
+      rules('rules-1'),
+      holding('h-1', ALICE, 'posters', '1', TRANSFERABLE, { locked: true }),
+      holding('h-2', ALICE, 'posters', '2', TRANSFERABLE, { locked: true }),
+      allocatedItem('item-1'),
+      allocatedItem('item-2'),
+      several,
+    ]);
+    const context = await registry(items).allocationContext('alloc-several', true);
+    assert.deepEqual(
+      context.disclosedContracts.map((disclosed) => disclosed.contractId),
+      ['rules-1', 'h-1', 'item-1', 'h-2', 'item-2']
     );
   });
 
@@ -887,6 +925,29 @@ describe('the cost of one request', () => {
     assert.deepEqual(ledger.queries, []);
     assert.equal((await r.settlementFactory(settlement(ids(100)), true)).factoryId, 'rules-1');
     assert.equal(ledger.most, 10);
+  });
+
+  it('settles at most 100 sent items, and refuses more before it reads them', async () => {
+    const ledgerWith = (itemsPerAllocation: number) => {
+      const several = ids(4).map((id) => {
+        const sending = allocation(id, `h-${id}`, `i-${id}`);
+        sending.payload.furtherItems = ids(itemsPerAllocation - 1).map((item) => ({
+          lockedHolding: `h-${id}-${item}`,
+          allocatedItem: `i-${id}-${item}`,
+        }));
+        return sending;
+      });
+      return new CountingLedger([rules('rules-1'), ...several]);
+    };
+    const request = settlement(ids(4));
+    assert.equal((await registry(ledgerWith(25)).settlementFactory(request, true)).factoryId, 'rules-1');
+    const ledger = ledgerWith(26);
+    await rejects(
+      registry(ledger).settlementFactory(request, true),
+      400,
+      'choiceArguments.allocations: must send at most 100 items'
+    );
+    assert.equal(ledger.started, 4);
   });
 
   it('stops reading allocations soon after the first unknown one', async () => {

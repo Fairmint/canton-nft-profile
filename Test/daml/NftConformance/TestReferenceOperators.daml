@@ -311,7 +311,7 @@ test_operator_change_is_not_reusable = do
   _ <- issue (referenceAdapter "or" registry "domains" enforced) alice "3"
   pure ()
 
--- | An item locked for a transfer is refused, and with it the batch, until the transfer ends. A
+-- | An item locked for a transfer is refused, and with it the batch, until its deadline. A
 -- cancelled change moves nothing, and any one signatory can cancel.
 test_operator_change_locked_and_cancelled : Script ()
 test_operator_change_locked_and_cancelled = do
@@ -336,13 +336,13 @@ test_operator_change_locked_and_cancelled = do
   (registry, changeCid) <- changeRules registry [op2]
   mustFailWithMessage "operators of a locked holding" $
     by [admin] (toHoldings changeCid registry.rulesCid [asItem freeCid, asItem lockedCid])
-  -- The registry expires the lapsed transfer and moves both items.
+  -- From the deadline on the registry moves both items, and closes the lapsed transfer.
   passTime (days 1)
   expired <- submit admin do
     exerciseCmd (coerceContractId transferCid : ContractId NftTransferInstruction) NftTransferInstruction_Expire with
       rulesCid = registry.rulesCid
-  let [unlockedCid] = expired.senderChangeCids
-  _ <- submit admin do toHoldings changeCid registry.rulesCid [asItem freeCid, asItem unlockedCid]
+  expired.senderChangeCids === []
+  _ <- submit admin do toHoldings changeCid registry.rulesCid [asItem freeCid, asItem lockedCid]
   mustFailWithMessage "does not sign this change" $ by [alice, admin] (cancel changeCid alice)
   mustFail "the registry cancelling in an operator's name" $ by [admin] (cancel changeCid op2)
   submit op2 do cancel changeCid op2

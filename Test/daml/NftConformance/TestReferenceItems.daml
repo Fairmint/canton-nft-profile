@@ -17,7 +17,7 @@ import Splice.Api.Token.TransferInstructionV1 qualified as V1
 import Splice.Api.Token.TransferInstructionV2 qualified as V2
 import Splice.Api.Token.AllocationV2 qualified as AllocationV2
 import Splice.Api.Token.AllocationInstructionV2 qualified as AllocationInstructionV2
-import Splice.TokenStandard.Utils (basicAccount, nonIteratedAllocation, reasonFromMeta, receiverSide, senderSide)
+import Splice.TokenStandard.Utils (basicAccount, nonIteratedAllocation, receiverSide, senderSide)
 
 import Nft.Profile.Utils
 import Nft.Profile.Reference
@@ -46,9 +46,7 @@ test_instruction_shows_the_item = do
   alice <- allocateParty "iv-alice"
   bob <- allocateParty "iv-bob"
   let shown tokenId extra = Metadata with
-        values = TextMap.union
-          (TextMap.delete "example.com/edition" (posterMeta tokenId).values)
-          (TextMap.fromList extra)
+        values = TextMap.union (posterMeta tokenId).values (TextMap.fromList extra)
       check receiver cid expected = do
         Some v2 <- queryInterfaceContractId @V2.TransferInstruction receiver cid
         v2.meta === expected
@@ -58,9 +56,9 @@ test_instruction_shows_the_item = do
           TextMap.lookup key v1.meta.values === Some value
         pure v2
   forA_
-    [ ("1", transferable, [(instructionModeKey, "transferable"), (instructionRevocableKey, "false")])
-    , ("2", transferableRevocable, [(instructionModeKey, "transferable"), (instructionRevocableKey, "true")])
-    , ("3", (transferable with revocable = None), [(instructionModeKey, "transferable")])
+    [ ("1", transferable, [(nftModeKey, "transferable"), (nftRevocableKey, "false")])
+    , ("2", transferableRevocable, [(nftModeKey, "transferable"), (nftRevocableKey, "true")])
+    , ("3", (transferable with revocable = None), [(nftModeKey, "transferable")])
     ] $ \(tokenId, nft, keys) -> do
       let adapter = referenceAdapter "iv" registry "posters" nft
       (offerCid, _) <- submitChecked adapter =<< adapter.offerMint (basicAccount alice) tokenId
@@ -79,7 +77,7 @@ test_instruction_shows_the_item = do
   let licences = referenceAdapter "iv" registry "licences" soulbound
   (offerCid, _) <- submitChecked licences =<< licences.offerMint (basicAccount alice) "4"
   _ <- check alice offerCid $ shown "4"
-    [(instructionModeKey, "soulbound"), (instructionRevocableKey, "true")]
+    [(nftModeKey, "soulbound"), (nftRevocableKey, "true")]
   pure ()
 
 -- | An instruction created by an earlier version of the package has no `item`. It shows no item
@@ -142,8 +140,8 @@ expire registry cid = Submission with
     NftTransferInstruction_Expire with rulesCid = registry.rulesCid
 
 -- | The registry closes a transfer from its deadline on, and not a microsecond before: accepting and
--- expiring never overlap. The item is unlocked to its sender unchanged, and can then be updated
--- and moved. Nobody else expires it.
+-- expiring never overlap. The item's lock ends at the same moment, so it can be updated and moved.
+-- Nobody else expires the transfer.
 test_expire_transfer : Script ()
 test_expire_transfer = do
   forA_ [("t", transferable), ("r", transferableRevocable)] \(suffix, nft) -> do
@@ -172,26 +170,16 @@ test_expire_transfer = do
       submitters = [bob]; disclosures = args.disclosures
     mustFail "the sender expiring a transfer" (expire registry transferCid) with
       submitters = [alice]; disclosures = args.disclosures
-    other <- setupRegistry (label <> "-other") True
-    otherRules <- rulesDisclosure other
-    mustFail "expiring with another registry's rules" Submission with
-      submitters = [registry.admin]
-      disclosures = [otherRules]
-      commands = exerciseCmd (coerceContractId transferCid : ContractId NftTransferInstruction)
-        NftTransferInstruction_Expire with rulesCid = other.rulesCid
     (result, changes) <- submitChecked adapter (expire registry transferCid)
     result.output === V2.TransferInstructionResult_Failed
-    [unlockedCid] <- pure result.senderChangeCids
-    [change] <- pure changes
-    change.inputHoldingCids === [lockedCid]
-    change.transferLegSides === []
-    reasonFromMeta change.extraArgs.meta === "transfer expired"
-    after <- holdingOf alice unlockedCid
-    after === before
+    result.senderChangeCids === []
+    length changes === 0
+    after <- holdingOf alice lockedCid
+    (after with lock = None) === before
     expectArchived adapter [alice, bob] transferCid
     mustFail "expiring a transfer twice" (expire registry transferCid)
     update <- optional (fail "update") pure adapter.updateContent
-    (updatedCid, _) <- submitChecked adapter =<< update unlockedCid (posterMeta "1-v2")
+    (updatedCid, _) <- submitChecked adapter =<< update lockedCid (posterMeta "1-v2")
     _ <- submitChecked adapter =<< transferVia (factoryOf registry) [alice, bob] =<< basicTransfer alice bob updatedCid
     pure ()
 

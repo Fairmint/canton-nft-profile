@@ -7,8 +7,7 @@
 - [ ] `npm run lint:daml`, `npm run build`, `npm run check:package-ids` and `npm test` pass.
 - [ ] In `reference-registry` and `nft-reader`, `npm run typecheck` and `npm test` pass, if they
       changed.
-- [ ] A test covers every behaviour that changed, and a mutant covers every new conformance check.
-- [ ] No field of a released type is reordered or removed, and new fields are optional and appended.
+- [ ] Tests cover the change.
 - [ ] No real party ids, account data, tokens or personal data are included.
 
 Do not report a vulnerability here. See `SECURITY.md`.

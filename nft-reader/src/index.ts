@@ -14,12 +14,17 @@ export type {
 export {
   NFT_ID_NAMESPACE,
   NFT_META_KEYS,
+  NFT_OFFER_KEYS,
   NFT_PROFILE_NAMESPACE,
   nftMetaProblems,
+  nftValidity,
   readNftContent,
+  readNftOfferTerms,
   renderNftMetadata,
   type NftContent,
   type NftContentField,
+  type NftOfferTerms,
+  type NftValidity,
 } from './metadata.ts';
 export { nftInstrumentIdText, parseNftInstrumentId, type NftInstrumentIdParts } from './instrumentId.ts';
 export { credentialClaim, holderCanRevokeCredential, readCredentialView, readNftView } from './views.ts';

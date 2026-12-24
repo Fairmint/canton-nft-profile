@@ -105,6 +105,8 @@ A participant that does not know a package refuses the whole query with
   [Safety checks](https://github.com/Fairmint/canton-nft-profile/blob/main/docs/wallets.md#safety-checks).
 - **The content.** `item.content` is the registry's text. Escape it, and check the scheme of a URI
   before you load it.
+- **Whether an item has expired.** `readItem` accepts an expired item, which is still its owner's.
+  If you rely on the item, call `nftValidity`.
 - **Whether a credential is valid today.** Compare its `validFrom` and `validUntil` with the time.
 - **Who must authorize a transfer.** `transferable` and `canOfferTransfer` say only that the item is
   neither soulbound nor locked. If its account has a `provider`, a transfer needs the owner and the
@@ -118,6 +120,8 @@ A participant that does not know a package refuses the whole query with
 | --------------------------------------------- | -------------------------------------------------------------------------- |
 | `parseNftInstrumentId`, `nftInstrumentIdText` | Split an instrument id into collection and token, and build one            |
 | `nftMetaProblems`, `renderNftMetadata`        | For issuers: check metadata against section 7 of the CIP, and write it     |
+| `nftValidity`                                 | Whether an item is past its `cip-133/nft-expires-at`, at a time you give   |
+| `readNftOfferTerms`                           | What an offer says of its item: soulbound, revocable                       |
 | `holdingCredentialOf`, `credentialClaim`      | Read an item that is also a `Credential` of the draft Credentials Standard |
 | `readNftView`, `readCredentialView`           | Decode one view, for example from the result of a choice                   |
 

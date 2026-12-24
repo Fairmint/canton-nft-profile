@@ -25,8 +25,11 @@ the test that shows them.
   identity, so it can never change for an issued item.
 - **The operators** are parties that sign the registry's rules and every item with it. Their
   signature shows a verifier that an item was created by this code. Choose at least one that is
-  independent of the registry. Without one, the main guarantees in
-  [TRUST-BOUNDARY.md](../TRUST-BOUNDARY.md) are lost.
+  independent of the registry. Without one, the ledger still protects an item that its owner signs
+  from being moved or burned, but not against a second copy of its id: `Enforced` is then your
+  promise, as `Policy` is. See
+  [No independent operator](../TRUST-BOUNDARY.md#no-independent-operator). If you issue alone, say
+  so where you describe your items.
 
 Operators do not approve each item. But the network needs the participants of an item's signatories
 to confirm each transaction. **While an operator's participant is down, the items it signed cannot
@@ -102,8 +105,10 @@ The difference is who makes sure.
 
 The cost of `Enforced`: the record grows with each id and is part of each transaction that issues,
 and two transactions cannot issue in one collection at the same time. So issue in batches, and split
-a large drop into several collections. The size at which this matters has not been measured. Use
-`Policy` if you issue many items at a high rate.
+a large drop into several collections. **Plan for at most 50,000 ids in one enforced collection.**
+With UUIDs as token ids and Canton's default limit for a transaction (10 MB), a collection stops at
+about 114,000 ids, and sooner with longer ids. It can then issue nothing more, and its record cannot
+move to new operators. Use `Policy` if you issue many items at a high rate.
 
 An id stays used even if its offer is rejected, withdrawn or lapses.
 
@@ -130,6 +135,31 @@ meta = Metadata with
     , ("example.com/edition", "first")
     ]
 ```
+
+### Collection, expiry, royalty and final content
+
+These keys are optional. They need version 0.2.0 of the packages on every participant that handles
+the item, and they are proposed for CIP-0133 in an amendment that is not approved yet.
+
+- **Collection:** `nftCollectionNameKey` and `nftCollectionUriKey`. Each item carries its own copy.
+  A new value means a content change of each item, so what may change, such as artwork, fits better
+  in the document. Everyone who can read the item sees both.
+- **Expiry:** `nftExpiresAtKey`, in UTC and exactly in the form `2027-01-31T23:59:59Z`. Nothing
+  happens on the ledger at that time. The item stays in the wallet and can still be transferred. The
+  app that admits the holder is what checks it. To renew an item, change its content.
+- **Royalty:** `nftRoyaltyBpsKey`, from `1` to `10000` (100%), and `nftRoyaltyRecipientKey`, a party
+  id. Set both or neither. It tells a venue what you ask for on a resale. Nothing on the ledger
+  collects it, and an owner can transfer an item without paying. Everyone who can read the item sees
+  the recipient. It has no use on a soulbound item, which cannot be resold.
+
+- **Final content:** `nftContentFinalKey`, set to `true`. From then on `NftHolding_UpdateContent`
+  refuses every change of the item's metadata, also to remove the key. Set it when you issue the
+  item, or later with a content change, for example after a reveal. It cannot be undone, so leave it
+  out if you may have to renew an expiry or correct a mistake. It covers the metadata, not the bytes
+  at its URIs: set `nftContentHashKey` too, for the document.
+
+An expiry and a royalty are content, so you can change them on an unlocked item without its owner,
+unless its content is final.
 
 ## Issue items
 
@@ -234,29 +264,44 @@ first:
 start to end. It also shows that when the executor submits both and the payment fails, the item
 stays. A sale between two owners is steps 2 to 4.
 
-Set a settlement deadline. Without one, the item stays locked until somebody ends the allocation. A
-`committed` allocation without a deadline can be ended only by its executors.
+To sell several items to one buyer, put them all in one allocation, each on its own leg.
+
+Always set a settlement deadline. At the deadline the items are free again, whatever the others do.
+Without one, they stay locked until somebody ends the allocation, which also needs the participants
+of its executors. A `committed` allocation without a deadline can be ended only by its executors.
 
 ## Change content, revoke and burn
 
-| Action         | Choice                                                  | Who                             | Needs                                |
-| -------------- | ------------------------------------------------------- | ------------------------------- | ------------------------------------ |
-| Change content | `NftHolding_UpdateContent`                              | The registry, without the owner | An unlocked item and a reason        |
-| Revoke         | `NftHolding_Revoke`                                     | The registry, without the owner | `revocable = Some True` and a reason |
-| Burn           | A transfer to the burn account, from the owner's wallet | The owner                       | `burnsAccepted = True`               |
-| Replace        | Revoke or burn, then issue with `supersedes`            | The registry                    | A new id                             |
+| Action         | Choice                                                  | Who                             | Needs                                            |
+| -------------- | ------------------------------------------------------- | ------------------------------- | ------------------------------------------------ |
+| Change content | `NftHolding_UpdateContent`                              | The registry, without the owner | An unlocked item that is not final, and a reason |
+| Revoke         | `NftHolding_Revoke`                                     | The registry, without the owner | `revocable = Some True` and a reason             |
+| Burn           | A transfer to the burn account, from the owner's wallet | The owner                       | `burnsAccepted = True`                           |
+| Replace        | Revoke or burn, then issue with `supersedes`            | The registry                    | A new id                                         |
 
-Name the pending transfer or allocation in `pending` to revoke a locked item. It ends with the item.
+**Revoke a locked item.** Name its pending transfer or allocation in `pending`, and both end
+together. That needs the participants of the owner, and it fails while one is offline. Then leave
+`pending` out: the item alone ends, and an `NftRevokedLock` stays. Nobody can accept or settle what
+is left. Close it later with `NftRevokedLock_Close`. If you revoked several items of one allocation
+like this, close it once and name the other records in `furtherRecords`. Until then the allocation
+cannot be withdrawn. Its other items stay locked until you close it or its deadline passes.
+`test_revoke_locked_item_alone` in
+[`TestReference.daml`](../Test/daml/NftConformance/TestReference.daml) shows both steps.
+
+**You cannot always revoke at once.** The owner sees the item, so Canton refuses the revocation
+while the owner's participant has not vetted the package. The item then still verifies. If others
+rely on your revocations, also publish a list of the ids that you have revoked. See
+[Whose participants an action needs](../TRUST-BOUNDARY.md#whose-participants-an-action-needs).
 
 Each content change gives the item a new contract id. Its instrument id stays.
 
 ## Close lapsed offers and transfers
 
-After `executeBefore`, a transfer can no longer be accepted, but its item stays locked until
-somebody ends the transfer. The receiver can reject and the sender can withdraw it. If neither does,
-the registry exercises `NftTransferInstruction_Expire`, which returns the item to its sender,
-unlocked. Run this regularly. It also closes a lapsed mint offer. `test_expire_transfer` and
-`test_expire_mint_offer` in
+After `executeBefore`, a transfer can no longer be accepted, and its item is free. The instruction
+stays until the receiver rejects it, the sender withdraws it, or the registry exercises
+`NftTransferInstruction_Expire`. Run this regularly. It also closes a lapsed mint offer. The item of
+a transfer opened before 0.2.0 stays locked until one of these ends the transfer.
+`test_expire_transfer` and `test_expire_mint_offer` in
 [`TestReferenceItems.daml`](../Test/daml/NftConformance/TestReferenceItems.daml) show both.
 
 `executeBefore` has no upper limit. A sender can lock an item for years, and you cannot change its
@@ -275,9 +320,11 @@ carries those of the old operators. The registry, every old and every new operat
 [`TestReferenceOperators.daml`](../Test/daml/NftConformance/TestReferenceOperators.daml) shows these
 steps as code:
 
-1. The registry creates an `NftOperatorChangeProposal` with `oldOperators` and `newOperators`. Each
-   old and new operator exercises `NftOperatorChangeProposal_Approve`. The last approval creates an
-   `NftOperatorChange`, which lets the registry do the rest alone.
+1. The registry creates an `NftOperatorChangeProposal` with `oldOperators` and `newOperators`. A new
+   operator first rejects every open `NftRulesProposal` of this registry that it has approved, as in
+   [Set up the registry](#set-up-the-registry). Then each old and new operator exercises
+   `NftOperatorChangeProposal_Approve`. The last approval creates an `NftOperatorChange`, which lets
+   the registry do the rest alone.
 2. Move the rules with `NftOperatorChange_ApplyToRules`.
 3. Move every record of an enforced collection with `NftOperatorChange_ApplyToCollections`.
 4. Move every item with `NftOperatorChange_ApplyToHoldings`, in batches.
@@ -293,9 +340,8 @@ another. In between:
   that has not moved cannot issue.
 - A locked item cannot move until its transfer or allocation ends, and mostly you cannot end it. A
   transfer ends when its receiver accepts or rejects it or its sender withdraws it. An allocation
-  ends when its owner withdraws it (if it is not `committed`) or its executors cancel it. You can
-  expire a transfer only from its `executeBefore` on, and move an allocated item only after the
-  settlement deadline. You can revoke a revocable item at any time.
+  ends when its owner withdraws it (if it is not `committed`) or its executors cancel it. Otherwise
+  you wait for the lock's expiry: `executeBefore`, or the settlement deadline.
 - So a holder can keep its item from moving for as long as it likes, with a distant deadline or
   none. Agree with the old operators when you will stop. An item left behind cannot be transferred,
   burned or allocated under the new rules, and moving it later needs the old operators again.
@@ -311,21 +357,23 @@ old operators for that, so it should trust that at least one of them is independ
 
 A registry that has no operators adds its first ones with `NftRules_UpdateSettings`,
 `NftCollection_ReplaceOperators` and `NftHolding_ReplaceOperators`. The registry and all the new
-operators must authorize each of these in one submission together. There is no proposal that
+operators must authorize each of these in one submission together, after the new operators have
+rejected any open `NftRulesProposal` of this registry that they approved. There is no proposal that
 collects their approvals one after another, so it is easier to start with an operator. Nobody
 independent vouched for the existing contracts, so the new operators must check each one before they
 authorize it. A registry that has operators cannot go back to none.
 
 ## Limits
 
+- **Up to about 114,000 ids in one enforced collection.** See
+  [Choose how uniqueness is upheld](#choose-how-uniqueness-is-upheld).
 - **No V1 allocations.** Holdings and transfers support V1 and V2 of the token standard. A venue
   that knows only V1 allocations cannot settle an item.
 - **No paid soulbound issuance.** A soulbound item cannot be allocated, so its issuance cannot
   settle in one transaction with a payment. Take the payment first, or fork.
-- **No content freeze.** You cannot promise on the ledger that content is final. The CIP has no way
-  to say it.
-- **No royalties.** Neither the profile nor the reference collects them.
-- **No scheduled expiry of an item.** Put an end date in your own metadata, and revoke or ignore the
+- **No enforced royalties.** An item can state one. Neither the profile nor the reference collects
+  it.
+- **No enforced expiry of an item.** An item can state an end date. Apps check it, or you revoke the
   item after it.
 - **One burn policy** for the whole registry.
 - **No iterated settlement**, the CIP-0112 feature that settles one allocation several times.

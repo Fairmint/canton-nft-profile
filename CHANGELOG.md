@@ -39,8 +39,8 @@ compares it with the DARs you built.
 
 ## 0.2.1
 
-This version adds six optional metadata keys, which are proposed for CIP-0133 in an amendment that
-is not approved yet. Until it is, they can change.
+This version adds six optional metadata keys. They are among the proposed changes to CIP-0133 that
+the [specification](docs/specification/cip-0133.md) includes.
 
 **Helpers, `NftProfileUtils-v01`**
 

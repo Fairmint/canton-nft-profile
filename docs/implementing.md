@@ -77,9 +77,9 @@ registry needs, not a design to copy.
 
 The tables below map each rule of the CIP to the interface that carries it, the helper that covers
 it and the conformance check that tests it. Section numbers refer to
-[CIP-0133](https://github.com/canton-foundation/cips/blob/main/cip-0133/cip-0133.md). Helpers
-without a prefix are in [`NftProfileUtils`](../NftProfileUtils/daml/Nft/Profile/Utils.daml). Those
-marked "Splice" are in the DAR `splice-token-standard-utils`.
+[CIP-0133](specification/cip-0133.md). Helpers without a prefix are in
+[`NftProfileUtils`](../NftProfileUtils/daml/Nft/Profile/Utils.daml). Those marked "Splice" are in
+the DAR `splice-token-standard-utils`.
 
 ### Every item
 

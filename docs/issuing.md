@@ -55,9 +55,10 @@ Three fields are fixed when you issue an item:
 | Licences               | Soulbound    | `Some True`  | Enforced     | Change the terms with a content change                                                         |
 | Game items             | Transferable | `Some True`  | Policy       | `Some False` if players must be sure to keep an item. Issue in batches                         |
 
-These are starting points, not rules. CIP-0133
-[section 10](https://github.com/canton-foundation/cips/blob/main/cip-0133/cip-0133.md#10-use-cases-informative)
-has more use cases, also some for which this profile is the wrong choice.
+The [equity certificate example](../examples/equity-certificate/README.md) goes through the choices
+for one application. These are starting points, not rules. CIP-0133
+[section 10](specification/cip-0133.md#10-use-cases-informative) has more use cases, also some for
+which this profile is the wrong choice.
 
 A buyer of a revocable item must trust you not to take it back. Say in your terms when you revoke.
 
@@ -139,7 +140,7 @@ meta = Metadata with
 ### Collection, expiry, royalty and final content
 
 These keys are optional. They need version 0.2.0 of the packages on every participant that handles
-the item, and they are proposed for CIP-0133 in an amendment that is not approved yet.
+the item.
 
 - **Collection:** `nftCollectionNameKey` and `nftCollectionUriKey`. Each item carries its own copy.
   A new value means a content change of each item, so what may change, such as artwork, fits better

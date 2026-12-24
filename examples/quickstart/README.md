@@ -18,7 +18,8 @@ cd generated/build/NftProfileQuickstart
 PATH="$HOME/.dpm/bin:$PATH" dpm test
 ```
 
-The script passes if the output says `quickstart: ok`. `npm test` at the root runs it too.
+The script passes if the output says `quickstart: ok`. A long coverage report follows that line, so
+look above it. `npm test` at the root runs the script too.
 
 ## Start your own project from it
 
@@ -40,3 +41,6 @@ Script code must be built with the same SDK as the packages it uses.
 
 This example is one package of scripts, with no templates of its own. If you add templates, put them
 in a package of their own, without `daml-script`, so that you can deploy it.
+
+To issue the same items on a running ledger, with a server for wallets, follow
+[docs/deploying.md](../../docs/deploying.md).

@@ -1,0 +1,169 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- | An equity certificate as an item of the reference implementation: issued,
+-- verified, and replaced after a sale of part of the shares. The README beside
+-- this package explains each choice.
+--
+-- The parties:
+--
+-- * `agent` keeps the company's register of shareholders. It runs the registry
+--   and issues the certificates.
+-- * `operator` is independent of the agent and co-signs the registry's rules.
+-- * `alice` and `bob` are shareholders.
+-- * `bank` wants to see Alice's certificate. It has no stake in it.
+module Certificate where
+
+import DA.Assert ((===))
+import DA.Map qualified as Map
+import DA.TextMap qualified as TextMap
+import DA.Time (addRelTime, days)
+
+import Daml.Script
+
+import Splice.Api.Token.MetadataV1
+import Splice.Api.Token.HoldingV2
+import Splice.Api.Token.TransferInstructionV2
+import Splice.Api.Token.NonFungible.V1
+import Splice.TokenStandard.Utils (basicAccount, toAnyContractId)
+
+import Nft.Profile.Utils
+import Nft.Profile.Reference
+
+certificate : Script ()
+certificate = do
+  agent <- allocateParty "agent"
+  operator <- allocateParty "operator"
+  alice <- allocateParty "alice"
+  bob <- allocateParty "bob"
+  bank <- allocateParty "bank"
+  now <- getTime
+  let tomorrow = addRelTime now (days 1)
+
+  -- 1. Set up the registry. The holder of a certificate cannot burn it, because
+  -- only the agent changes the register. The collection enforces uniqueness, so
+  -- the ledger refuses to issue a certificate id twice.
+  proposalCid <- submit agent $ createCmd NftRulesProposal with
+    admin = agent
+    operators = [operator]
+    burnsAccepted = False
+    collections = Map.fromList [("certificates", Some NftUniqueness_Enforced)]
+    approved = []
+  approval <- submit operator $ exerciseCmd proposalCid NftRulesProposal_Approve with operator
+  let Some rulesCid = approval.rulesCid
+  Some rulesDisclosure <- queryDisclosure agent rulesCid
+
+  -- 2. Alice holds 1,000 shares in the register. The agent offers her the
+  -- certificate. In production the token id is a random UUID.
+  let first = certificateItem agent "3f0c" 1000 None
+  issued <- submit agent $ exerciseCmd rulesCid NftRules_OfferMints with
+    offers = [NftMintOffer (basicAccount alice) first None]
+    collectionCids = approval.collectionCids
+    requestedAt = now
+    executeBefore = tomorrow
+    reason = "Issued"
+  let [offerCid] = issued.instructionCids
+
+  -- 3. Alice accepts, with any wallet that supports Token Standard V2.
+  submit (actAs alice <> disclose rulesDisclosure) $
+    exerciseCmd offerCid TransferInstruction_Accept with
+      actors = [alice]
+      extraArgs = contextNaming rulesCid
+  [(firstCid, _)] <- queryInterface @Holding alice
+
+  -- 4. She cannot transfer it: the item is soulbound. Shares change hands in
+  -- the register, not by passing on a certificate.
+  submitMustFail (actAs alice <> disclose rulesDisclosure) $
+    exerciseCmd (toInterfaceContractId @TransferFactory rulesCid) TransferFactory_Transfer with
+      transfer = Transfer with
+        sender = basicAccount alice
+        receiver = basicAccount bob
+        amount = 1.0
+        instrumentId = first.instrumentId
+        requestedAt = now
+        executeBefore = tomorrow
+        inputHoldingCids = [firstCid]
+        meta = emptyMetadata
+      actors = [alice]
+      extraArgs = ExtraArgs with context = emptyChoiceContext; meta = emptyMetadata
+
+  -- 5. Alice shows it to her bank: she sends it the created event, here a
+  -- disclosure. The bank reads the item on the ledger and checks who signed.
+  let firstNftCid = fromInterfaceContractId @NftHolding firstCid
+      read = exerciseCmd (toInterfaceContractId @Nft firstNftCid) Nft_PublicFetch with actors = [bank]
+  Some shown <- queryDisclosure alice firstNftCid
+  fetched <- submit (actAs bank <> disclose shown) read
+  publicFetchProblems agent [operator] fetched === []
+  fetched.holdingView.account.owner === Some alice
+  TextMap.lookup sharesKey fetched.holdingView.meta.values === Some "1000"
+
+  -- 6. Alice and Bob agree in advance to receive certificates, so that a
+  -- replacement arrives in the same transaction that ends the old one.
+  [alicePreapproval, bobPreapproval] <- forA [alice, bob] \holder ->
+    submit holder $ createCmd NftPreapproval with
+      admin = agent
+      account = basicAccount holder
+      operators = Some [operator]
+      collectionIds = Some ["certificates"]
+      coversTransfers = False
+      expiresAt = None
+
+  -- 7. Alice sells 400 shares to Bob. Once the register shows it, the agent
+  -- revokes her certificate and issues one for each of them. It is one
+  -- submission, so all of it happens or none. Alice's new certificate names the
+  -- one it replaces. Bob's does not: that would tell Bob its id.
+  let remainder = certificateItem agent "9b1e" 600 (Some first.instrumentId)
+      sold = certificateItem agent "c47a" 400 None
+  submit agent $
+    exerciseCmd firstNftCid NftHolding_Revoke with
+      rulesCid
+      reason = "Replaced after a sale of 400 shares"
+      pending = None
+    *> exerciseCmd rulesCid NftRules_OfferMints with
+      offers =
+        [ NftMintOffer (basicAccount alice) remainder (Some alicePreapproval)
+        , NftMintOffer (basicAccount bob) sold (Some bobPreapproval) ]
+      collectionCids = issued.collectionCids
+      requestedAt = now
+      executeBefore = tomorrow
+      reason = "Issued after a sale of 400 shares"
+  sharesHeldBy alice >>= (=== ["600"])
+  sharesHeldBy bob >>= (=== ["400"])
+
+  -- 8. The old certificate no longer verifies: the contract that Alice showed
+  -- is not active.
+  submitMustFail (actAs bank <> disclose shown) read
+
+-- | A certificate for a number of shares. Its id and its name say nothing about
+-- the holder.
+certificateItem : Party -> Text -> Int -> Optional InstrumentId -> NftItem
+certificateItem agent tokenId shares supersedes = NftItem with
+  instrumentId = nftInstrumentId agent "certificates" tokenId
+  meta = Metadata $ TextMap.fromList
+    [ (nftNameKey, "Example Inc., Class A Common Stock")
+    , (nftDescriptionKey, "Certifies an entry in the register of shareholders.")
+    , (sharesKey, show shares)
+    , ("example.com/share-class", "class-a-common")
+    ]
+  nft = NftView with
+    mode = NftMode_Soulbound
+    uniqueness = Some NftUniqueness_Enforced
+    revocable = Some True
+    supersedes
+
+-- | The registry's own attribute, under a DNS name that it owns.
+sharesKey : Text
+sharesKey = "example.com/shares"
+
+-- | The number of shares on each certificate that a party holds.
+sharesHeldBy : Party -> Script [Text]
+sharesHeldBy holder = do
+  holdings <- queryInterface @Holding holder
+  pure [ shares | (_, Some holding) <- holdings
+                , Some shares <- [TextMap.lookup sharesKey holding.meta.values] ]
+
+-- | The choice context of accepting an offer: it names the registry's rules. In
+-- production the registry server gives it to the wallet.
+contextNaming : ContractId NftRules -> ExtraArgs
+contextNaming rulesCid = ExtraArgs with
+  context = ChoiceContext (TextMap.fromList [(rulesContextKey, AV_ContractId (toAnyContractId rulesCid))])
+  meta = emptyMetadata

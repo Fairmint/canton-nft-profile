@@ -21,7 +21,7 @@
     "localnet:teardown": "npm run --silent localnet -- teardown"
   },
   "devDependencies": {
-    "@fairmint/canton-dev-tools": "0.2.8"
+    "@fairmint/canton-dev-tools": "0.2.11"
   },
   "engines": {
     "node": ">=24"

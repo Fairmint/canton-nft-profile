@@ -663,7 +663,45 @@ describe('allocations', () => {
     await rejects(
       registry(ledger()).allocationFactory(allocationRequest(['h-free'], [instrumentIdText('posters', '1')]), true),
       400,
-      "choiceArguments.inputHoldingCids: the holding is not the sent instrument in the authorizer's account"
+      "choiceArguments.inputHoldingCids: the holding is not a sent instrument in the authorizer's account"
+    );
+  });
+
+  it('allocation factory: takes several items, and refuses more holdings than items or a soulbound one', async () => {
+    const items = new FakeLedger([
+      rules('rules-1'),
+      holding('h-1', ALICE, 'posters', '1', TRANSFERABLE),
+      holding('h-2', ALICE, 'posters', '2', TRANSFERABLE),
+      holding('h-cert', ALICE, 'certificates', 'c1', SOULBOUND),
+    ]);
+    const legs = [instrumentIdText('posters', '1'), instrumentIdText('posters', '2')];
+    const result = await registry(items).allocationFactory(allocationRequest(['h-1', 'h-2'], legs), true);
+    assert.equal(result.factoryId, 'rules-1');
+    await rejects(registry(items).allocationFactory(allocationRequest(['h-1', 'h-2', 'h-1'], legs), true), 400);
+    await rejects(
+      registry(items).allocationFactory(
+        allocationRequest(['h-1', 'h-cert'], [...legs, instrumentIdText('certificates', 'c1')]),
+        true
+      ),
+      400
+    );
+  });
+
+  it('discloses every item of an allocation that sends several', async () => {
+    const several = allocation('alloc-several', 'h-1', 'item-1');
+    several.payload.furtherItems = [{ lockedHolding: 'h-2', allocatedItem: 'item-2' }];
+    const items = new FakeLedger([
+      rules('rules-1'),
+      holding('h-1', ALICE, 'posters', '1', TRANSFERABLE, { locked: true }),
+      holding('h-2', ALICE, 'posters', '2', TRANSFERABLE, { locked: true }),
+      allocatedItem('item-1'),
+      allocatedItem('item-2'),
+      several,
+    ]);
+    const context = await registry(items).allocationContext('alloc-several', true);
+    assert.deepEqual(
+      context.disclosedContracts.map((disclosed) => disclosed.contractId),
+      ['rules-1', 'h-1', 'item-1', 'h-2', 'item-2']
     );
   });
 

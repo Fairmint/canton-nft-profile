@@ -5,7 +5,7 @@ sdk-version: 3.4.10
 # revoked or updated through the registry's own choices.
 name: NftProfileReference-v01
 source: daml
-version: 0.1.0
+version: 0.2.0
 dependencies:
   - daml-prim
   - daml-stdlib
@@ -20,7 +20,7 @@ data-dependencies:
   - ../libs/splice/daml/dars/splice-api-token-allocation-instruction-v2-1.0.0.dar
   - ../libs/splice/daml/dars/splice-token-standard-utils-2.0.0.dar
   - ../NftProfileApi/.daml/dist/fairmint-placeholder-splice-api-token-non-fungible-v1-0.0.1.dar
-  - ../NftProfileUtils/.daml/dist/NftProfileUtils-v01-0.1.0.dar
+  - ../NftProfileUtils/.daml/dist/NftProfileUtils-v01-0.2.0.dar
 codegen:
   js:
     output-directory: ../generated/js

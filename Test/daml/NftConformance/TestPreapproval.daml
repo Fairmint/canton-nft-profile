@@ -413,6 +413,7 @@ test_preapproval_names_operators = do
         meta = emptyMetadata
       mintItem = Some item
       item = None
+      lockExpires = None
   let deliver preapprovalCid = by [registry.admin] $ exerciseCmd preapprovalCid NftPreapproval_Accept with
         instructionCid = forgedOfferCid
         rulesCid = forgedRulesCid
@@ -729,3 +730,17 @@ test_preapproval_runs_only_reference_code = do
       extraArgs = ExtraArgs with context = emptyChoiceContext; meta = emptyMetadata
   debts <- query @Debt registry.admin
   length debts === 1
+
+-- | Anyone can name a registry in a pre-approval. The registry ends one it does not want, and nobody
+-- else does so in its name.
+test_preapproval_dismiss : Script ()
+test_preapproval_dismiss = do
+  registry <- setupRegistry "pd" True
+  alice <- allocateParty "pd-alice"
+  bob <- allocateParty "pd-bob"
+  preapprovalCid <- preapprove (mintsTo registry (basicAccount alice))
+  mustFail "a third party dismissing a pre-approval" $
+    by [bob] (exerciseCmd preapprovalCid NftPreapproval_Dismiss)
+  submit registry.admin do exerciseCmd preapprovalCid NftPreapproval_Dismiss
+  remaining <- query @NftPreapproval registry.admin
+  remaining === []

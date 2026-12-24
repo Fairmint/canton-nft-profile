@@ -15,14 +15,16 @@ Profile on Token Standard V2", which is approved. It contains:
 - a registry server that gives wallets what they need to accept and transfer items;
 - a TypeScript reader that turns ledger data into items for a wallet, with no dependencies.
 
-**This is a pre-1.0 reference for DevNet. It has not been audited.** Read
+**This is a pre-1.0 reference for DevNet. It has not been audited.** Only the latest version is
+maintained, and any version can change what an earlier one did. Read
 [TRUST-BOUNDARY.md](TRUST-BOUNDARY.md) before you build on it.
 
 **It is for** issuers of unique items, and for developers of wallets, indexers and venues that
 handle them.
 
 **It is not for** several equal copies held as one balance: use an ordinary token instrument. It has
-no marketplace listings, escrow or royalties, and no metadata for a whole collection. The CIP has a
+no marketplace listings or escrow. An item can state a royalty and an end date, but the ledger
+enforces neither. The CIP has a
 [table of use cases](https://github.com/canton-foundation/cips/blob/main/cip-0133/cip-0133.md#10-use-cases-informative)
 and a list of what is
 [out of scope](https://github.com/canton-foundation/cips/blob/main/cip-0133/cip-0133.md#scope).
@@ -117,7 +119,8 @@ that a contract runs exactly this code.
 
 The two interface packages have a `fairmint-placeholder-` prefix until Splice, the project that
 maintains the token standard, publishes its own packages under the final names. The prefix keeps the
-two apart on a participant.
+two apart on a participant. An item issued on the placeholder package does not become an item of the
+final one: its registry issues it again.
 
 | Package | Version | Package id | SHA-256 of the DAR | SDK |
 | --- | --- | --- | --- | --- |
@@ -125,9 +128,12 @@ two apart on a participant.
 | `fairmint-placeholder-splice-api-credential-record-v1` | 0.0.1 | `91d3e010334fe872dca8e746e248694e2772263dbc3060061e2d9649e24f8734` | `60304e602ea8a34dee36775312182d12e22ad52035f6ae8f798ac9db5f9db322` | 3.4.10 |
 | `NftProfileUtils-v01` | 0.0.2 | `3d49c5d4057d3278186fd43c4ae63e7e56d328d6b57994eb65a8229d7c138308` | `89075bcf0c1f85d207564ba9ae64afdff090606dacd1e0dd61b92d8dd4c1d2b6` | 3.4.10 |
 | `NftProfileUtils-v01` | 0.1.0 | `b9f2582a1327a3c7976b0fffbc7f5a31d42761353b42b51c7c5182dbabfb0bf1` | `9fdf99c69bc4943f4b6b4685f119841cea77fe80566742ddc22b09e24f66454d` | 3.4.10 |
+| `NftProfileUtils-v01` | 0.2.0 | `70d95b312bfc1843d394155f3578f4e41952ca26380c697b1be2b58c92e02284` | `e4ffd126c464d5f15f95f99583ec307b5a560e7e862916aa52d20d118eed1394` | 3.4.10 |
 | `NftProfileReference-v01` | 0.0.2 | `d69a59c7b8b9f594b93ccedbb174ef56642c2cc1ea0f1fcf48ae8b316302046b` | `ac32adeea835c3ff8dd08fcad7172bc28b3b8449c7817d3e2f342d8bac33b50c` | 3.4.10 |
 | `NftProfileReference-v01` | 0.1.0 | `c1aa59a6edb5ddb305016d91d938fc8f2d8890caf603c7397c49e39b38240f47` | `1ec601b233cf7bb2359b01e93b478481be57c81f9a0c0547a7cc7a7d857939f1` | 3.4.10 |
+| `NftProfileReference-v01` | 0.2.0 | `f8feb0a537b611012a518d2b6c45ffc456f7331495848ed6ddfc6b7aa84ca027` | `fdd0f6cb518d3ee610ad01aca3e735a1d38f93c7d14c3697085be408eb6c7894` | 3.4.10 |
 | `NftProfileConformance-v01` | 0.1.0 | `4339e7d068c026eb845ab232962417435ad8713339421aaa244c9abdca7ef84c` | `0d73e3d0f8a19f2555bb8603ead660a3aa09588e9a08978b34ff07d28080799b` | 3.4.10 |
+| `NftProfileConformance-v01` | 0.2.0 | `5987702dce8834d536abb767c5945cbee66f68863ecd82287266648a9fd16b01` | `49b3c312b80db4c46183b3df86bb3ec0c1e9dce3744a0d558f8a74ee6b7507c3` | 3.4.10 |
 
 To upload the reference to a participant, take the DARs from a
 [release](https://github.com/Fairmint/canton-nft-profile/releases) and compare `sha256sum *.dar`
@@ -136,7 +142,9 @@ with this table. Or build them: they are then in `generated/build/*/.daml/dist/`
 [`released-packages.json`](released-packages.json), and [CHANGELOG.md](CHANGELOG.md) says what
 changed.
 
-## What you can trust
+## What the ledger enforces, and what it does not
+
+This describes the code of the reference. It is not a warranty.
 
 - **Consent.** No choice of the reference puts an item into an account that did not agree to it, for
   the item or in advance.
@@ -145,8 +153,8 @@ changed.
 - **Content.** The registry can replace the content of any unlocked item without the owner.
 - **Soulbound items** cannot be transferred or settled. An item always moves whole.
 - **Uniqueness** is enforced by the ledger only in collections that declare it.
-- **An independent operator is essential.** The registry and all its operators together can create
-  contracts outside these rules. With no operator, the registry can do so alone.
+- **These rules assume an independent operator.** The registry and all its operators together can
+  create contracts outside these rules. With no operator, the registry can do so alone.
 - **The registry server is off-ledger.** It decides what it lists and answers. It cannot move an
   item.
 

@@ -88,6 +88,18 @@ describe('publicFetchProblems (the Daml function, in TypeScript)', () => {
     ]);
   });
 
+  it('requires the signature of the owner of an item declared not revocable', () => {
+    const declared = (signatories: string[]) => {
+      const result = fetchResult({ signatories });
+      return { ...result, nftView: { ...result.nftView, revocable: false } };
+    };
+    const owner = fetchResult().holdingView.account.owner as string;
+    assert.deepEqual(publicFetchProblems(ADMIN, [OPERATOR], declared([ADMIN, OPERATOR])), [
+      'signatories: the owner did not sign an item declared not revocable',
+    ]);
+    assert.deepEqual(publicFetchProblems(ADMIN, [OPERATOR], declared([ADMIN, OPERATOR, owner])), []);
+  });
+
   it('checks the holding as nftHoldingProblems does', () => {
     const problems = publicFetchProblems(
       ADMIN,
@@ -102,6 +114,10 @@ describe('publicFetchProblems (the Daml function, in TypeScript)', () => {
               'cip-133/nft-image': '',
               'cip-133/nft-colour': 'red',
               'cip-133/nft-content-hash': 'sha256:abc',
+              'cip-133/nft-expires-at': '2027-02-29T00:00:00Z',
+              'cip-133/nft-royalty-bps': '10001',
+              'cip-133/nft-content-final': 'false',
+              'cip-133/nft-mode': 'soulbound',
               'example.com/other': 'kept',
             },
           },
@@ -114,9 +130,33 @@ describe('publicFetchProblems (the Daml function, in TypeScript)', () => {
       'instrumentId.id: must have the form cip-133/id:nft/<collectionId>/<tokenId>',
       `meta: ${NFT_NAME_KEY} is required`,
       'meta: cip-133/nft-image must be non-empty',
-      'meta: cip-133/nft-colour is reserved for later versions of the profile',
       'meta: cip-133/nft-content-hash must be <algorithm>:<hex>, such as sha256:<64 hex digits>',
+      'meta: cip-133/nft-expires-at must be a UTC time, such as 2027-01-31T23:59:59Z',
+      'meta: cip-133/nft-royalty-bps and cip-133/nft-royalty-recipient must be set together',
+      'meta: cip-133/nft-royalty-bps must be a whole number from 1 to 10000',
+      'meta: cip-133/nft-content-final must be true, or left out',
+      'meta: cip-133/nft-mode describes an offer and is not set on an item',
     ]);
+  });
+
+  it('accepts the collection, expiry, royalty and final keys', () => {
+    const result = fetchResult({
+      holding: {
+        instrumentId: { admin: ADMIN, id: instrumentIdText('posters', '1') },
+        meta: {
+          values: {
+            [NFT_NAME_KEY]: 'x',
+            'cip-133/nft-collection-name': 'Posters',
+            'cip-133/nft-collection-uri': 'https://example.com/posters.json',
+            'cip-133/nft-expires-at': '2028-02-29T00:00:00Z',
+            'cip-133/nft-royalty-bps': '250',
+            'cip-133/nft-royalty-recipient': OPERATOR,
+            'cip-133/nft-content-final': 'true',
+          },
+        },
+      },
+    });
+    assert.deepEqual(publicFetchProblems(ADMIN, [OPERATOR], result), []);
   });
 
   it('accepts a well-formed content hash and a token id that contains a slash', () => {

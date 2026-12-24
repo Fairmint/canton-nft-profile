@@ -14,8 +14,8 @@ import { TokenStandardService } from '@canton-network/core-token-standard-servic
 /** Must match the exact versions pinned in package.json. */
 export const WALLET = {
   name: '@canton-network/wallet-sdk',
-  version: '1.7.0',
-  service: '@canton-network/core-token-standard-service@2.4.0',
+  version: '1.9.0',
+  service: '@canton-network/core-token-standard-service@2.9.0',
 } as const;
 
 export interface HolderOptions {

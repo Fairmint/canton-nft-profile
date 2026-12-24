@@ -10,7 +10,7 @@ import DA.Assert ((===))
 import DA.Foldable (forA_)
 import DA.List (sort)
 import DA.Map qualified as Map
-import DA.Optional (catOptionals, fromSomeNote, isNone, isSome, optionalToList)
+import DA.Optional (catOptionals, fromOptional, fromSomeNote, isNone, isSome, optionalToList)
 import DA.Text qualified as T
 import DA.TextMap qualified as TextMap
 import DA.Time (addRelTime, days, hours)
@@ -75,11 +75,15 @@ data Variant
     -- ^ Anyone accepts, rejects and withdraws a pending transfer.
   | AllocatesFractions
   | AllocatesTwoInputs
+  | AllocatesOneItem
+    -- ^ An allocation of two items is refused.
   | SettlesOneSidedBatch
     -- ^ A batch settles without the receiver's allocation.
   | SettlesLate
   | ChangesAllocatedItems
     -- ^ The content of an item locked for an allocation changes.
+  | ChangesFinalItems
+    -- ^ So does the content of an item that is marked final.
   | MovesSoulboundToSelf
   | NamesAnotherInstrument
     -- ^ The events of transfers name an item that does not exist.
@@ -113,8 +117,18 @@ data Variant
     -- ^ A revocation gives the item to the registry.
   | BurnsToRegistry
     -- ^ So does a burn.
+  | BurnsLocked
+    -- ^ A burn does not check whether the item is locked.
+  | BurnsFractions
+    -- ^ Nor the amount: a burn of a part burns the item.
+  | BurnsWithTwoInputs
+    -- ^ Nor that there is one input holding: a burn with two burns the first.
+  | BurnsLate
+    -- ^ Nor the deadline.
+  | BurnsForRegistry
+    -- ^ The registry burns an item through the transfer factory without its owner.
   | RejectKeeps
-    -- ^ So does the rejection of a mint offer.
+    -- ^ The rejection of a mint offer gives the item to the registry.
   | FactoryMintMoves
     -- ^ A mint of an existing item through the transfer factory takes it from its owner.
   | ProviderAccount
@@ -133,6 +147,8 @@ data Variant
     -- leaves the expired lock on the item.
   | RefusesWithdrawal
     -- ^ Only the executors end an allocation.
+  | RefusesFinalMark
+    -- ^ No item is marked final.
   | EmptyDescription
     -- ^ The items have an empty description.
   | MintsTokensToo
@@ -226,6 +242,10 @@ template SmallRegistry
         assertMsg "the item is locked" $ case item.holding.lock of
           None -> True
           Some lock -> variant == ChangesAllocatedItems && lock.context == Some "allocation"
+        assertMsg "the content is final" $
+          isNone (TextMap.lookup nftContentFinalKey item.holding.meta.values) || variant == ChangesFinalItems
+        assertMsg "no final items" $
+          isNone (TextMap.lookup nftContentFinalKey newMeta.values) || variant /= RefusesFinalMark
         archive itemCid
         newCid <- toInterfaceContractId <$> create item with holding = item.holding with meta = newMeta
         logNftContentChange (toInterfaceContractId self) admin item.holding.account
@@ -261,8 +281,10 @@ template SmallRegistry
             bothAct = sort arg.actors == sort (senderParties <> receiverParties)
               || toleratesCoActors variant && includesAll (senderParties <> receiverParties)
             toSelf = transfer.sender == transfer.receiver && variant == MovesSoulboundToSelf
+            burnsAs defect = variant == defect && transfer.receiver == burnAccount
         assertMsg "actors" $ variant == FactoryMintMoves && transfer.sender == mintAccount || bothAct || sort arg.actors == sort senderParties
           || toleratesCoActors variant && includesAll senderParties
+          || burnsAs BurnsForRegistry && arg.actors == [admin]
         now <- getTime
         if variant == FactoryMintMoves && transfer.sender == mintAccount then do
           let Some (AV_ContractId anyCid) = TextMap.lookup "item" arg.extraArgs.context.values
@@ -273,20 +295,21 @@ template SmallRegistry
             sender = item.holding.account; inputHoldingCids = [toInterfaceContractId itemCid]
           pure (transferResult (V2.TransferInstructionResult_Completed [movedCid]))
          else do
-        assertMsg "the times" (transfer.requestedAt <= now && now < transfer.executeBefore)
+        assertMsg "the times" (transfer.requestedAt <= now && (now < transfer.executeBefore || burnsAs BurnsLate))
         assertMsg "the sender" (isSome transfer.sender.owner)
-        assertMsg "the amount" (transfer.amount == 1.0)
+        assertMsg "the amount" (transfer.amount == 1.0 || burnsAs BurnsFractions && transfer.amount < 1.0)
         assertMsg "too long" (variant /= ShortOnly || transfer.executeBefore <= transfer.requestedAt `addRelTime` hours 1)
         assertMsg "no burn" (variant /= BurnsByAllocation || transfer.receiver /= burnAccount)
         assertMsg "a self-transfer" (transfer.sender /= transfer.receiver || toSelf)
         inputCid <- case transfer.inputHoldingCids of
           [cid] -> pure cid
+          cid :: _ | burnsAs BurnsWithTwoInputs -> pure cid
           _ -> abort "the input holdings"
         let itemCid = coerceContractId inputCid : ContractId Item
         item <- fetch itemCid
         assertMsg "the item" $ item.admin == admin && (variant == TakesAnyHolding || item.holding.account == transfer.sender)
           && item.holding.instrumentId == transfer.instrumentId
-          && (variant `elem` [SpendsLocked, CopiesLockedOnRefusal] || isFree now item)
+          && (variant `elem` [SpendsLocked, CopiesLockedOnRefusal] || burnsAs BurnsLocked || isFree now item)
         assertMsg "the item is soulbound" $
           item.nft.mode == NftMode_Transferable || transfer.receiver == burnAccount || toSelf
         if variant == CopiesLockedOnRefusal && not (isFree now item)
@@ -330,6 +353,7 @@ template SmallRegistry
         assertMsg "a mint or a burn" (all (\leg -> isSome leg.otherside.owner || variant == BurnsByAllocation && leg.otherside == burnAccount) spec.transferLegSides)
         assertMsg "the amounts" $
           variant == AllocatesFractions || all (\leg -> leg.amount == 1.0) spec.transferLegSides
+        assertMsg "one item" (variant /= AllocatesOneItem || length sent <= 1)
         assertMsg "the inputs" $ length sent == length arg.inputHoldingCids
           || variant == AllocatesTwoInputs && length sent == 1 && length arg.inputHoldingCids == 2
         now <- getTime
@@ -422,7 +446,7 @@ template PendingTransfer
           , (V2.TIA_Reject, [accountParties admin transfer.receiver] <> [ [admin] | variant == RegistryMayReject ])
           , (V2.TIA_Withdraw, [accountParties admin transfer.sender])
           ]
-        meta = emptyMetadata
+        meta = nftInstructionMeta (fromOptional emptyMetadata content) nft
       transferInstruction_acceptExtraObservers _ = []
       transferInstruction_rejectExtraObservers _ = []
       transferInstruction_withdrawExtraObservers _ = []
@@ -818,6 +842,7 @@ test_suite_refuses_copies_and_fractions = do
   expectFailed (cards with transferFactory = None; allocationFactory = None) "mint offer" "leaves 2 active holdings of"
   refusesTransferable AllocatesFractions "whole-item allocations" "an allocation of amount 0.5: the submission succeeded"
   refusesTransferable AllocatesTwoInputs "whole-item allocations" "an allocation with two input holdings: the submission succeeded"
+  refusesTransferable AllocatesOneItem "several items in one allocation" "one item"
 
 -- | Who may act on allocations and pending transfers.
 test_suite_refuses_unchecked_actors : Script ()
@@ -916,6 +941,29 @@ test_suite_refuses_misplaced_items = do
   refusesTransferable SpendsLocked "allocation swap"
     "a transfer of an item that is allocated to a settlement: the submission succeeded"
 
+-- | A burn follows the rules of every transfer, and the registry does not burn an item alone unless
+-- the item says that it can.
+test_suite_refuses_invalid_burns : Script ()
+test_suite_refuses_invalid_burns = do
+  refusesTransferable BurnsLocked "transfer"
+    "a burn of an item that is locked for a pending transfer: the submission succeeded"
+  refusesTransferable BurnsLocked "allocation swap"
+    "a burn of an item that is allocated to a settlement: the submission succeeded"
+  refusesTransferable BurnsFractions "burn" "a burn of amount 0.5: the submission succeeded"
+  refusesTransferable BurnsWithTwoInputs "burn" "a burn with two input holdings: the submission succeeded"
+  refusesTransferable BurnsLate "burn" "a burn whose executeBefore has passed: the submission succeeded"
+  undeclared <- smallRegistry BurnsForRegistry transferableItems with revocable = None
+  expectFailed undeclared "burn"
+    "the registry burning the owner's item through the transfer factory: the submission succeeded"
+  expectConforms [] =<< smallRegistry BurnsForRegistry transferableItems
+
+-- | Content marked final does not change. A registry need not take the mark.
+test_suite_checks_final_content : Script ()
+test_suite_checks_final_content = do
+  refusesTransferable ChangesFinalItems "content change"
+    "a content change of an item whose content is final: the submission succeeded"
+  expectConforms [] =<< smallRegistry RefusesFinalMark transferableItems
+
 -- | A registry that needs a further acceptance conforms, whether the registry accepts after the
 -- receiver or before it.
 test_suite_follows_pending_instructions : Script ()
@@ -929,26 +977,41 @@ test_suite_accepts_what_the_texts_allow = do
   tolerant <- smallRegistry ToleratesCoActors transferableItems
   expectConforms ["co-actors"] tolerant
   expectWarned tolerant "co-actors" "a third party accepting a mint offer alongside the receiver"
+
+-- | So is a registry whose authorizers cannot withdraw an allocation, or whose items have an empty
+-- description.
+test_suite_accepts_refused_withdrawals_and_empty_descriptions : Script ()
+test_suite_accepts_refused_withdrawals_and_empty_descriptions = do
   executorsOnly <- smallRegistry RefusesWithdrawal transferableItems
   expectConforms ["withdraw and cancel"] executorsOnly
   expectWarned executorsOnly "withdraw and cancel" "the authorizer cannot withdraw an uncommitted allocation"
   expectConforms [] =<< smallRegistry EmptyDescription transferableItems
 
--- | Locks and other tokens that the profile leaves to the registry.
-test_suite_accepts_expired_locks_and_other_tokens : Script ()
-test_suite_accepts_expired_locks_and_other_tokens = do
-  -- A lock may expire by itself, counted from when the item was locked.
+-- | A lock may expire by itself, counted from when the item was locked.
+test_suite_accepts_expired_locks : Script ()
+test_suite_accepts_expired_locks = do
   expectConforms [] =<< smallRegistry KeepsExpiredLocks transferableItems
-  -- Section 3 is about the items, not about the registry's other tokens.
+
+-- | Section 3 is about the items, not about the registry's other tokens.
+test_suite_accepts_other_tokens : Script ()
+test_suite_accepts_other_tokens = do
   expectConforms [] =<< smallRegistry MintsTokensToo transferableItems
   expectConforms [] =<< smallRegistry RewardsOwner transferableItems
+
+-- | Nor about a token that a burn gives the item's owner.
+test_suite_accepts_burn_receipts : Script ()
+test_suite_accepts_burn_receipts = do
   expectConforms [] =<< smallRegistry BurnReceipt transferableItems
 
--- | Who sees a locked item, whether a pending transfer locks it at all, and how long one may run.
+-- | Who sees a locked item, and whether a pending transfer locks it at all.
 test_suite_accepts_other_pending_transfers : Script ()
 test_suite_accepts_other_pending_transfers = do
   expectConforms [] =<< smallRegistry LocksVisible transferableItems
   expectConforms [] =<< smallRegistry NoLockPending transferableItems
+
+-- | Whether a transfer is pending at all, and how long one may run.
+test_suite_accepts_known_receivers_and_short_transfers : Script ()
+test_suite_accepts_known_receivers_and_short_transfers = do
   expectConforms [] =<< smallRegistry KnownReceivers transferableItems
   short <- smallRegistry ShortOnly transferableItems
   expectConforms [] short with transferDuration = hours 1
@@ -959,10 +1022,14 @@ test_suite_accepts_failed_accepts = do
   expectConforms [] =<< smallRegistry LateAcceptFails transferableItems
   expectConforms [] =<< smallRegistry CoActorFails transferableItems
 
--- | Who else may reject, and how a burn or a withdrawal is done.
-test_suite_accepts_other_actors_and_burns : Script ()
-test_suite_accepts_other_actors_and_burns = do
+-- | Who else may reject, and how a withdrawal is done.
+test_suite_accepts_other_actors : Script ()
+test_suite_accepts_other_actors = do
   expectConforms [] =<< smallRegistry RegistryMayReject transferableItems
   expectConforms [] =<< smallRegistry TwoStepWithdrawal transferableItems
+
+-- | How a burn is done.
+test_suite_accepts_burns_by_allocation : Script ()
+test_suite_accepts_burns_by_allocation = do
   byAllocation <- smallRegistry BurnsByAllocation transferableItems
   expectConforms [] byAllocation with burnsAccepted = False

@@ -9,11 +9,11 @@ import DA.Assert ((===))
 import DA.Foldable (forA_)
 import DA.Map qualified as Map
 import DA.Set qualified as Set
-import DA.Optional (catOptionals, fromSomeNote, isNone, isSome, optionalToList)
-import DA.List (sort)
+import DA.Optional (catOptionals, fromSomeNote, isNone, isSome)
+import DA.List (last, sort)
 import DA.Text qualified as T
 import DA.TextMap qualified as TextMap
-import DA.Date (Month (Jan), date)
+import DA.Date (Month (Feb, Jan), date, datetime)
 import DA.Time (addRelTime, days, time)
 
 import Daml.Script
@@ -82,6 +82,10 @@ posterMeta tokenId = Metadata with
     , (nftImageKey, "https://example.com/posters/" <> tokenId <> ".png")
     , (nftUriKey, "https://example.com/posters/" <> tokenId <> ".json")
     , (nftContentHashKey, "sha256:" <> T.implode (map (const "a") [1 .. 64]))
+    , (nftCollectionNameKey, "Posters")
+    , (nftCollectionUriKey, "https://example.com/posters.json")
+      -- Long past, so every test also shows that expiry changes nothing on the ledger.
+    , (nftExpiresAtKey, "1960-01-01T00:00:00Z")
     , ("example.com/edition", "first")
     ]
 
@@ -119,8 +123,9 @@ allocationDisclosures registry cid = do
   case allocation of
     None -> pure []
     Some a -> do
-      locked <- mapA (queryDisclosure registry.admin) (optionalToList a.lockedHolding)
-      items <- mapA (queryDisclosure registry.admin) (optionalToList a.allocatedItem)
+      let sent = lockedItems a
+      locked <- mapA (queryDisclosure registry.admin . (.lockedHolding)) sent
+      items <- mapA (queryDisclosure registry.admin . (.allocatedItem)) sent
       pure (catOptionals locked <> catOptionals items)
 
 settlementFactoryOf : Registry -> [ContractId AllocationV2.Allocation] -> Script SettlementFactoryChoice
@@ -330,20 +335,10 @@ test_no_content_change_while_locked = do
   [(lockedCid, _)] <- queryInterface @V2.Holding alice
   update <- optional (fail "update") pure adapter.updateContent
   mustFail "changing the content of a locked holding" =<< update lockedCid (posterMeta "1-v2")
-  -- The lock of a pending transfer has no expiry: past the deadline the content still cannot
-  -- change, until the sender withdraws the transfer.
+  -- The lock ends with the transfer's deadline, and the content can change again. The change drops
+  -- the expired lock.
   passTime (days 2)
-  mustFail "changing the content of a locked holding after the deadline" =<< update lockedCid (posterMeta "1-v2")
-  [(instructionCid, _)] <- queryInterface @V2.TransferInstruction alice
-  args <- instructionArgsOf registry instructionCid
-  (withdrawn, _) <- submitChecked adapter Submission with
-    submitters = [alice]
-    disclosures = args.disclosures
-    commands = exerciseCmd instructionCid V2.TransferInstruction_Withdraw with
-      actors = [alice]
-      extraArgs = ExtraArgs with context = args.context; meta = emptyMetadata
-  [unlockedCid] <- pure withdrawn.senderChangeCids
-  (newCid, _) <- submitChecked adapter =<< update unlockedCid (posterMeta "1-v2")
+  (newCid, _) <- submitChecked adapter =<< update lockedCid (posterMeta "1-v2")
   updated <- holdingOf alice newCid
   updated.lock === None
   updated.meta === posterMeta "1-v2"
@@ -357,6 +352,24 @@ test_content_change_cannot_drop_the_name = do
   update <- optional (fail "update") pure adapter.updateContent
   mustFail "a content change that drops the name" =<<
     update holdingCid (Metadata with values = TextMap.fromList [(nftImageKey, "https://example.com/x.png")])
+
+-- | An item can be issued with final content. It cannot change, and it still moves with its content.
+test_final_content : Script ()
+test_final_content = do
+  registry <- setupRegistry "rf" True
+  let base = referenceAdapter "rf" registry "posters" transferable
+      final name = Metadata with values = TextMap.fromList [(nftNameKey, name), (nftContentFinalKey, "true")]
+  alice <- allocateParty "rf-alice"
+  bob <- allocateParty "rf-bob"
+  offer <- offerItem registry alice (NftItem (nftInstrumentId registry.admin "posters" "1") (final "1") transferable) None
+  offerCid <- submit registry.admin offer.commands
+  holdingCid <- acceptVia base alice offerCid
+  update <- optional (fail "update") pure base.updateContent
+  forA_ [("other content", final "2"), ("no mark", posterMeta "1")] $ \(label, meta) ->
+    mustFail ("a change of final content to " <> label) =<< update holdingCid meta
+  movedCid <- moveItem base alice bob holdingCid
+  moved <- holdingOf bob movedCid
+  moved.meta === final "1"
 
 -- | Owner custody (an item that is not revocable): the owner signs the holding, so the ledger
 -- refuses every archive or move the owner did not authorize. The registry and its operators cannot
@@ -469,7 +482,30 @@ test_cip_0133_namespace = do
     , "cip-133/nft-uri"
     , "cip-133/nft-content-hash"
     , "cip-133/nft-confidentiality-ref"
+    , "cip-133/nft-collection-name"
+    , "cip-133/nft-collection-uri"
+    , "cip-133/nft-expires-at"
+    , "cip-133/nft-royalty-bps"
+    , "cip-133/nft-royalty-recipient"
+    , "cip-133/nft-content-final"
     ]
+
+-- | The formats of `cip-133/nft-expires-at` and `cip-133/nft-royalty-bps`, and an unknown key.
+test_expiry_and_royalty_formats : Script ()
+test_expiry_and_royalty_formats = do
+  -- A key that this version does not know is no problem, so that a later one can add keys.
+  nftMetaProblems (Metadata (TextMap.fromList [(nftNameKey, "x"), (profileNamespace <> "nft-colour", "red")])) === []
+  parseNftExpiresAt "2027-01-31T23:59:59Z" === Some (datetime 2027 Jan 31 23 59 59)
+  parseNftExpiresAt "2028-02-29T00:00:00Z" === Some (datetime 2028 Feb 29 0 0 0)
+  forA_
+    [ "", "2027-01-31", "2027-01-31T23:59:59", "2027-01-31T23:59:59+00:00", "2027-01-31T23:59:59.000Z"
+    , "2027-1-31T23:59:59Z", "2027-02-29T00:00:00Z", "2027-13-01T00:00:00Z", "2027-00-01T00:00:00Z"
+    , "2027-01-00T00:00:00Z", "2027-01-31T24:00:00Z", "2027-01-31T23:60:00Z", "2027-01-31T23:59:60Z"
+    , "0000-01-01T00:00:00Z", "+027-01-31T23:59:59Z", "2027-01-31 23:59:59Z", "2027-01-31T23:59:59ZZ"
+    ] $ \value -> (value, parseNftExpiresAt value) === (value, None)
+  map parseNftRoyaltyBps ["1", "250", "10000"] === [Some 1, Some 250, Some 10000]
+  forA_ ["", "0", "010", "10001", "-5", "+5", "2.5", "5%", "99999999999999999999"] $ \value ->
+    (value, parseNftRoyaltyBps value) === (value, None)
 
 
 -- Input validation
@@ -486,9 +522,18 @@ test_mint_validation = do
       refuse label offered collection = mustFail label =<< offerItem registry owner offered collection
   refuse "no name" (withMeta "1" [(nftImageKey, "https://example.com/1.png")]) None
   refuse "an empty name" (withMeta "1" [(nftNameKey, "")]) None
-  refuse "a reserved profile key" (withMeta "1" [(nftNameKey, "x"), (profileNamespace <> "nft-colour", "red")]) None
   refuse "a malformed content hash" (withMeta "1" [(nftNameKey, "x"), (nftContentHashKey, "abc")]) None
   refuse "a short sha256" (withMeta "1" [(nftNameKey, "x"), (nftContentHashKey, "sha256:abcd")]) None
+  refuse "an empty collection name" (withMeta "1" [(nftNameKey, "x"), (nftCollectionNameKey, "")]) None
+  refuse "an expiry without a time" (withMeta "1" [(nftNameKey, "x"), (nftExpiresAtKey, "2027-01-31")]) None
+  refuse "a royalty without a recipient" (withMeta "1" [(nftNameKey, "x"), (nftRoyaltyBpsKey, "250")]) None
+  refuse "a royalty recipient without a royalty"
+    (withMeta "1" [(nftNameKey, "x"), (nftRoyaltyRecipientKey, partyToText other)]) None
+  refuse "a royalty above the price"
+    (withMeta "1" [(nftNameKey, "x"), (nftRoyaltyBpsKey, "10001"), (nftRoyaltyRecipientKey, partyToText other)]) None
+  refuse "a royalty recipient that is not a party id"
+    (withMeta "1" [(nftNameKey, "x"), (nftRoyaltyBpsKey, "250"), (nftRoyaltyRecipientKey, "not a party!")]) None
+  refuse "a final mark that is not true" (withMeta "1" [(nftNameKey, "x"), (nftContentFinalKey, "false")]) None
   refuse "an empty token id" ((item "1") with instrumentId = nftInstrumentId registry.admin "posters" "") None
   refuse "an id without the profile prefix" ((item "1") with instrumentId = V2.InstrumentId registry.admin "posters/1") None
   refuse "another registry's instrument" ((item "1") with instrumentId = nftInstrumentId other "posters" "1") None
@@ -511,6 +556,10 @@ test_mint_validation = do
     disclosures = []
     commands = exerciseCmd namesCid NftCollection_Reserve with
       instrumentId = nftInstrumentId registry.admin "domains" "1"
+  -- An advisory royalty is accepted when it is complete.
+  royaltyOffer <- offerItem registry owner
+    (withMeta "royalty" [(nftNameKey, "x"), (nftRoyaltyBpsKey, "250"), (nftRoyaltyRecipientKey, partyToText other)]) None
+  _ <- submit registry.admin royaltyOffer.commands
   -- A token id may contain '/'; the id splits at the first '/' after the prefix. So the id built
   -- from collection "a/b" and token "1" is the id of collection "a" and token "b/1": the rule that a
   -- collection id has no '/' is checked where an id is built from its parts.
@@ -644,12 +693,11 @@ test_transfer_rules = do
   rejected.output === V2.TransferInstructionResult_Failed
   expectArchived adapter [alice, bob] againCid
 
--- | A pending transfer's lock has no expiry: the item cannot be spent, even after the transfer's
--- deadline, until the instruction is ended; the expired instruction cannot be accepted, and its
--- withdraw or reject unlocks the item. A wallet therefore never sees an expired lock on an item
--- whose instruction still exists.
-test_pending_lock_has_no_expiry : Script ()
-test_pending_lock_has_no_expiry = do
+-- | A pending transfer's lock ends at its deadline: from then on the owner spends the item, whether or
+-- not the instruction still exists. The expired instruction cannot be accepted, and ending it leaves
+-- the item, which has moved on, as it is.
+test_pending_lock_ends_at_the_deadline : Script ()
+test_pending_lock_ends_at_the_deadline = do
   forA_ [("t", transferable), ("r", transferableRevocable)] $ \(suffix, nft) -> do
     registry <- setupRegistry ("re-" <> suffix) True
     let adapter = referenceAdapter ("re-" <> suffix) registry "posters" nft
@@ -661,14 +709,11 @@ test_pending_lock_has_no_expiry = do
     (pending, _) <- submitChecked adapter =<< transferVia (factoryOf registry) [alice] transfer
     let V2.TransferInstructionResult_Pending instructionCid = pending.output
     [(lockedCid, Some locked)] <- queryInterface @V2.Holding alice
-    fmap (.expiresAt) locked.lock === Some None
+    fmap (.expiresAt) locked.lock === Some (Some transfer.executeBefore)
     fmap (.holders) locked.lock === Some [registry.admin]
     toCarol <- basicTransfer alice carol lockedCid
     mustFail "spending a holding locked for a pending transfer" =<< transferVia (factoryOf registry) [alice, carol] toCarol
     passTime (days 2)
-    toCarol <- basicTransfer alice carol lockedCid
-    mustFail "spending a locked holding after the transfer's deadline" =<<
-      transferVia (factoryOf registry) [alice, carol] toCarol
     args <- instructionArgsOf registry instructionCid
     mustFail "accepting an expired transfer" Submission with
       submitters = [bob]
@@ -676,6 +721,14 @@ test_pending_lock_has_no_expiry = do
       commands = exerciseCmd instructionCid V2.TransferInstruction_Accept with
         actors = [bob]
         extraArgs = ExtraArgs with context = args.context; meta = emptyMetadata
+    toCarol <- basicTransfer alice carol lockedCid
+    (result, _) <- submitChecked adapter =<< transferVia (factoryOf registry) [alice, carol] toCarol
+    let V2.TransferInstructionResult_Completed [carolCid] = result.output
+    received <- holdingOf carol carolCid
+    received.lock === None
+    received.meta === locked.meta
+    -- The item is Carol's now. Withdrawing the old transfer changes nothing.
+    args <- instructionArgsOf registry instructionCid
     (withdrawn, _) <- submitChecked adapter Submission with
       submitters = [alice]
       disclosures = args.disclosures
@@ -683,18 +736,46 @@ test_pending_lock_has_no_expiry = do
         actors = [alice]
         extraArgs = ExtraArgs with context = args.context; meta = emptyMetadata
     withdrawn.output === V2.TransferInstructionResult_Failed
-    [unlockedCid] <- pure withdrawn.senderChangeCids
-    unlocked <- holdingOf alice unlockedCid
-    unlocked.lock === None
-    unlocked.meta === locked.meta
-    -- Now free, the item moves.
-    toCarol <- basicTransfer alice carol unlockedCid
-    (result, _) <- submitChecked adapter =<< transferVia (factoryOf registry) [alice, carol] toCarol
-    case result.output of
-      V2.TransferInstructionResult_Completed [carolCid] -> do
-        received <- holdingOf carol carolCid
-        received.lock === None
-      other -> fail ("expected a completed transfer, got " <> show other)
+    withdrawn.senderChangeCids === []
+    carols <- queryInterface @V2.Holding carol
+    map fst carols === [carolCid]
+
+-- | A transfer opened before 0.2.0 has a lock without expiry. The item stays locked past the deadline,
+-- and ending the transfer unlocks it.
+test_transfer_opened_before_the_lock_expired : Script ()
+test_transfer_opened_before_the_lock_expired = do
+  registry <- setupRegistry "rq" True
+  let adapter = referenceAdapter "rq" registry "posters" transferable
+  alice <- allocateParty "rq-alice"
+  bob <- allocateParty "rq-bob"
+  holdingCid <- issue adapter alice "1"
+  transfer <- basicTransfer alice bob holdingCid
+  Some item <- queryContractId alice (coerceContractId holdingCid : ContractId NftHolding)
+  let signers = registry.admin :: alice :: registry.operators
+  submit (actAs signers) do archiveCmd (coerceContractId holdingCid : ContractId NftHolding)
+  lockedCid <- submit (actAs signers) do
+    createCmd item with
+      holding = item.holding with
+        lock = Some V2.Lock with
+          holders = [registry.admin]; expiresAt = None; expiresAfter = None; context = Some "transfer offer"
+  instructionCid <- submit (actAs signers) do
+    createCmd NftTransferInstruction with
+      admin = registry.admin
+      operators = registry.operators
+      transfer = transfer with inputHoldingCids = [toInterfaceContractId lockedCid]
+      mintItem = None
+      item = Some (NftItem item.holding.instrumentId item.holding.meta item.nft)
+      lockExpires = None
+  passTime (days 2)
+  again <- basicTransfer alice bob (toInterfaceContractId lockedCid)
+  mustFail "spending the item while its old transfer exists" =<< transferVia (factoryOf registry) [alice, bob] again
+  (expired, _) <- submitChecked adapter Submission with
+    submitters = [registry.admin]
+    disclosures = []
+    commands = exerciseCmd instructionCid NftTransferInstruction_Expire with rulesCid = registry.rulesCid
+  [unlockedCid] <- pure expired.senderChangeCids
+  unlocked <- holdingOf alice unlockedCid
+  unlocked.lock === None
 
 -- | Revoking an item locked for a pending transfer takes that transfer's instruction with it.
 test_revoke_locked_item : Script ()
@@ -715,7 +796,6 @@ test_revoke_locked_item = do
           rulesCid = registry.rulesCid
           reason = "court order"
           pending
-  mustFail "revoking a locked item without its pending transfer" (revoke None)
   -- Another item's pending transfer does not do.
   otherCid <- issue adapter alice "2"
   otherTransfer <- basicTransfer alice bob otherCid
@@ -739,6 +819,121 @@ test_revoke_locked_item = do
   length aliceHoldings === 1
   bobInstructions <- queryInterface @V2.TransferInstruction bob
   map fst bobInstructions === [otherInstructionCid]
+
+-- | The registry revokes a locked item without its transfer or allocation, as it must when one of
+-- their parties' participants does not confirm. What is left cannot be accepted or settled. The
+-- registry closes it with the record of the revocation, and only that item's.
+test_revoke_locked_item_alone : Script ()
+test_revoke_locked_item_alone = do
+  registry <- setupRegistry "rk" True
+  let adapter = referenceAdapter "rk" registry "licences" soulbound with mode = NftMode_Transferable
+  alice <- allocateParty "rk-alice"
+  bob <- allocateParty "rk-bob"
+  venue <- allocateParty "rk-venue"
+  let byRegistry commands = Submission with submitters = [registry.admin]; disclosures = []; commands
+      open tokenId = do
+        itemCid <- issue adapter alice tokenId
+        transfer <- basicTransfer alice bob itemCid
+        (pending, _) <- submitChecked adapter =<< transferVia (factoryOf registry) [alice] transfer
+        let V2.TransferInstructionResult_Pending instructionCid = pending.output
+        Some instruction <- queryInterfaceContractId @V2.TransferInstruction alice instructionCid
+        let [lockedCid] = instruction.transfer.inputHoldingCids
+        pure (instructionCid, lockedCid)
+      revokeAlone lockedCid = do
+        _ <- submitChecked adapter $ byRegistry $
+          exerciseCmd (coerceContractId lockedCid : ContractId NftHolding) NftHolding_Revoke with
+            rulesCid = registry.rulesCid; reason = "court order"; pending = None
+        [(revokedLockCid, _)] <- query @NftRevokedLock registry.admin
+        pure revokedLockCid
+      close revokedLockCid pending = byRegistry $
+        exerciseCmd revokedLockCid NftRevokedLock_Close with rulesCid = registry.rulesCid; pending
+      noRecordLeft = do
+        records <- query @NftRevokedLock registry.admin
+        records === []
+  -- A transfer.
+  (instructionCid, lockedCid) <- open "1"
+  (otherInstructionCid, _) <- open "2"
+  args <- instructionArgsOf registry instructionCid
+  revokedLockCid <- revokeAlone lockedCid
+  mustFail "accepting the transfer of a revoked item" Submission with
+    submitters = [bob]
+    disclosures = args.disclosures
+    commands = exerciseCmd instructionCid V2.TransferInstruction_Accept with
+      actors = [bob]; extraArgs = ExtraArgs with context = args.context; meta = emptyMetadata
+  let transferOf cid = Some (NftPending_Transfer (fromInterfaceContractId cid))
+  mustFailWithMessage "does not transfer the revoked item" (close revokedLockCid (transferOf otherInstructionCid))
+  -- The registry alone cannot make such a record for an item its operators sign.
+  forgedCid <- submit registry.admin do
+    createCmd NftRevokedLock with
+      admin = registry.admin; operators = []; holdingCid = coerceContractId lockedCid
+  mustFailWithMessage "is not a record of this registry and its operators" (close forgedCid (transferOf instructionCid))
+  submit registry.admin do archiveCmd forgedCid
+  _ <- submitChecked adapter (close revokedLockCid (transferOf instructionCid))
+  expectArchived adapter [alice, bob] instructionCid
+  noRecordLeft
+  -- An allocation of two items, with no deadline: the other item is released when it is closed.
+  itemCids <- forA ["3", "4"] $ \tokenId -> issue adapter alice tokenId
+  items <- forA itemCids (holdingOf alice)
+  settlement <- settlementInfo venue "sale"
+  let legs = [ AllocationV2.TransferLeg item.instrumentId.id (basicAccount alice) (basicAccount bob) 1.0 item.instrumentId.id emptyMetadata | item <- items ]
+  allocationCid <- allocateFor adapter alice settlement None (map senderSide legs) itemCids
+  Some allocation <- queryInterfaceContractId @AllocationV2.Allocation alice allocationCid
+  let [revokedCid, keptCid] = allocation.holdingCids
+      allocationOf = Some (NftPending_Allocation (coerceContractId allocationCid))
+  allocationLockCid <- revokeAlone revokedCid
+  mustFailWithMessage "does not transfer the revoked item" (close allocationLockCid (transferOf otherInstructionCid))
+  _ <- submitChecked adapter (close allocationLockCid allocationOf)
+  noRecordLeft
+  gone <- queryInterfaceContractId @AllocationV2.Allocation registry.admin allocationCid
+  assertMsg "the allocation is closed" (isNone gone)
+  allocated <- query @NftAllocatedItem registry.admin
+  allocated === []
+  kept <- queryInterfaceContractId @V2.Holding alice keptCid
+  assertMsg "the other item's locked holding is replaced" (isNone kept)
+  released <- queryFilter @NftHolding registry.admin (\h -> h.holding.instrumentId.id == (last legs).instrumentId)
+  [ h.holding.lock | (_, h) <- released ] === [None]
+  -- After its deadline, the transfer that is left ends without the registry's record.
+  (lateCid, lateLockedCid) <- open "5"
+  lateRecordCid <- revokeAlone lateLockedCid
+  passTime (days 2)
+  lateArgs <- instructionArgsOf registry lateCid
+  _ <- submitChecked adapter Submission with
+    submitters = [alice]
+    disclosures = lateArgs.disclosures
+    commands = exerciseCmd lateCid V2.TransferInstruction_Withdraw with
+      actors = [alice]; extraArgs = ExtraArgs with context = lateArgs.context; meta = emptyMetadata
+  _ <- submitChecked adapter (close lateRecordCid None)
+  noRecordLeft
+
+-- | An account with a provider needs both its parties to send or burn an item, also a revocable one,
+-- which neither of them signs.
+test_every_account_party_acts : Script ()
+test_every_account_party_acts = do
+  registry <- setupRegistry "rx" True
+  let adapter = referenceAdapter "rx" registry "licences" soulbound with mode = NftMode_Transferable
+  owner <- allocateParty "rx-owner"
+  provider <- allocateParty "rx-provider"
+  bob <- allocateParty "rx-bob"
+  let account = V2.Account with owner = Some owner; provider = Some provider; id = "vault"
+  (offerCid, _) <- submitChecked adapter =<< adapter.offerMint account "1"
+  args <- instructionArgsOf registry offerCid
+  (accepted, _) <- submitChecked adapter Submission with
+    submitters = [owner, provider]
+    disclosures = args.disclosures
+    commands = exerciseCmd offerCid V2.TransferInstruction_Accept with
+      actors = [owner, provider]; extraArgs = ExtraArgs with context = args.context; meta = emptyMetadata
+  let V2.TransferInstructionResult_Completed [itemCid] = accepted.output
+  sale <- basicTransfer owner bob itemCid
+  let toBob = sale with sender = account
+      toBurn = toBob with receiver = burnAccount
+      attempt actors transfer = transferVia (factoryOf registry) actors transfer
+  forA_ [("the owner", owner), ("the provider", provider)] $ \(who, party) -> do
+    mustFail ("a burn by " <> who <> " alone") =<< attempt [party] toBurn
+    mustFail ("a transfer by " <> who <> " alone and the receiver") =<< attempt [party, bob] toBob
+    mustFail ("an offer by " <> who <> " alone") =<< attempt [party] toBob
+  _ <- submitChecked adapter =<< attempt [owner, provider] toBurn
+  left <- query @NftHolding registry.admin
+  left === []
 
 -- | The registry cannot use the revocation path of an instruction or allocation to take an item that
 -- is not revocable (owner custody), nor to close a mint offer.
@@ -805,7 +1000,7 @@ test_provider_account = do
       executeBefore = now `addRelTime` days 1
       reason = "mint"
       preapprovalCid = None
-  args <- instructionArgsOf registry (toInterfaceContractId offerCid)
+  args <- instructionArgsOf registry offerCid
   let accept actors = Submission with
         submitters = actors
         disclosures = args.disclosures
@@ -1023,7 +1218,7 @@ test_foreign_event_log_refused = do
 --------------
 
 -- | A sale of one item settled through allocations, and the rules around it: a batch without the
--- receiver's allocation, an allocation that sends two items, settling after the deadline, and
+-- receiver's allocation, an allocation that sends one item twice, settling after the deadline, and
 -- settling as someone other than the executor all fail.
 test_allocation_rules : Script ()
 test_allocation_rules = do
@@ -1042,12 +1237,12 @@ test_allocation_rules = do
       leg1 = AllocationV2.TransferLeg "leg-1" (basicAccount alice) (basicAccount bob) 1.0 first.instrumentId.id emptyMetadata
       leg2 = AllocationV2.TransferLeg "leg-2" (basicAccount alice) (basicAccount bob) 1.0 second.instrumentId.id emptyMetadata
   factory <- allocationFactoryOf registry
-  mustFail "an allocation that sends two items" Submission with
+  mustFail "an allocation that sends one item twice" Submission with
     submitters = [alice]
     disclosures = factory.disclosures
     commands = exerciseCmd factory.factoryCid AllocationInstructionV2.AllocationFactory_Allocate with
       settlement
-      allocation = allocationSpec registry.admin alice deadline [senderSide leg1, senderSide leg2]
+      allocation = allocationSpec registry.admin alice deadline [senderSide leg1, senderSide leg1 with transferLegId = "leg-2"]
       requestedAt = now
       inputHoldingCids = [firstCid, secondCid]
       extraArgs = ExtraArgs with context = factory.context; meta = emptyMetadata
@@ -1164,6 +1359,24 @@ test_one_sided_settlement_refused = do
     mustFail ("receiver side with a forged batch proof (" <> label <> ")") $
       settleAlone received wrongProof (allocatedItemD :: receivedArgs.disclosures)
     copies >>= (=== 1)
+    -- Nor does a batch proof that the registry signs without its operators, for either side: one
+    -- would copy the item, the other destroy it.
+    forgedBatchCid <- submit registry.admin do
+      createCmd NftSettlementBatch with
+        admin = registry.admin
+        operators = []
+        settlement
+        allocationCids = [coerceContractId sent, coerceContractId received]
+        allocatedItems = TextMap.fromList [("leg", allocatedItemCid)]
+    forgedBatchD <- fromSomeNote "batch disclosure" <$> queryDisclosure registry.admin forgedBatchCid
+    let forgedProof = ChoiceContext with
+          values = TextMap.insert settlementBatchContextKey
+            (AV_ContractId (toAnyContractId forgedBatchCid))
+            receivedArgs.context.values
+    forA_ [received, sent] \cid ->
+      mustFailWithMessage "is not this registry's batch of this allocation" $
+        settleAlone cid forgedProof (forgedBatchD :: allocatedItemD :: receivedArgs.disclosures <> sentArgs.disclosures)
+    copies >>= (=== 1)
     -- After the sender's deadline its lock has expired; the receiver's allocation still cannot
     -- settle alone, so the item the sender keeps is the only one.
     passTime (days 2)
@@ -1209,12 +1422,94 @@ test_revoke_allocated_item = do
           rulesCid = registry.rulesCid
           reason = "court order"
           pending
-  mustFail "revoking an allocated item without its allocation" (revoke None)
   _ <- submitChecked adapter (revoke (Some (NftPending_Allocation (coerceContractId allocationCid))))
   remaining <- queryInterfaceContractId @AllocationV2.Allocation registry.admin allocationCid
   assertMsg "the allocation is archived" (isNone remaining)
   items <- query @NftAllocatedItem registry.admin
   items === []
+
+-- | CIP-0112 section 4.3.8 asks a registry to settle allocations of up to 25 legs, each of another
+-- instrument.
+test_allocation_of_25_items : Script ()
+test_allocation_of_25_items = do
+  registry <- setupRegistry "rn" True
+  let adapter = referenceAdapter "rn" registry "posters" transferable
+  alice <- allocateParty "rn-alice"
+  bob <- allocateParty "rn-bob"
+  venue <- allocateParty "rn-venue"
+  itemCids <- forA [1 .. 25] $ \n -> issue adapter alice (show n)
+  legs <- forA itemCids $ \cid -> do
+    item <- holdingOf alice cid
+    pure AllocationV2.TransferLeg with
+      transferLegId = item.instrumentId.id
+      sender = basicAccount alice
+      receiver = basicAccount bob
+      amount = 1.0
+      instrumentId = item.instrumentId.id
+      meta = emptyMetadata
+  settlement <- settlementInfo venue "sale-1"
+  now <- getTime
+  let deadline = Some (now `addRelTime` days 1)
+  sent <- allocateFor adapter alice settlement deadline (map senderSide legs) itemCids
+  received <- allocateFor adapter bob settlement deadline (map receiverSide legs) []
+  settlementFactory <- settlementFactoryOf registry [sent, received]
+  _ <- submitChecked adapter Submission with
+    submitters = [venue]
+    disclosures = settlementFactory.disclosures
+    commands = exerciseCmd settlementFactory.factoryCid AllocationV2.SettlementFactory_SettleBatch with
+      settlement
+      transferLegs = legs
+      allocations = map nonIteratedAllocation [sent, received]
+      actors = [venue]
+      extraArgs = ExtraArgs with context = emptyChoiceContext; meta = emptyMetadata
+  holdings <- queryInterface @V2.Holding bob
+  length [ () | (_, Some holding) <- holdings, holding.account == basicAccount bob, isNone holding.lock ] === 25
+
+-- | Revoking one item of an allocation ends the allocation, and gives the others back unlocked. After
+-- the settlement deadline the others are free already, and one that has moved on stays where it is.
+test_revoke_one_of_several_allocated_items : Script ()
+test_revoke_one_of_several_allocated_items = do
+  registry <- setupRegistry "rs" True
+  let adapter = referenceAdapter "rs" registry "licences" soulbound with mode = NftMode_Transferable
+  alice <- allocateParty "rs-alice"
+  bob <- allocateParty "rs-bob"
+  venue <- allocateParty "rs-venue"
+  let allocateThree prefix = do
+        itemCids <- forA ["1", "2", "3"] $ \n -> issue adapter alice (prefix <> n)
+        items <- forA itemCids (holdingOf alice)
+        settlement <- settlementInfo venue prefix
+        now <- getTime
+        let legs = [ AllocationV2.TransferLeg item.instrumentId.id (basicAccount alice) (basicAccount bob) 1.0 item.instrumentId.id emptyMetadata | item <- items ]
+        allocationCid <- allocateFor adapter alice settlement (Some (now `addRelTime` days 1)) (map senderSide legs) itemCids
+        Some allocation <- queryInterfaceContractId @AllocationV2.Allocation alice allocationCid
+        length allocation.holdingCids === 3
+        pure (allocationCid, allocation.holdingCids)
+      revoke allocationCid lockedCid = submitChecked adapter Submission with
+        submitters = [registry.admin]
+        disclosures = []
+        commands = exerciseCmd (coerceContractId lockedCid : ContractId NftHolding) NftHolding_Revoke with
+          rulesCid = registry.rulesCid
+          reason = "court order"
+          pending = Some (NftPending_Allocation (coerceContractId allocationCid))
+      ended allocationCid = do
+        remaining <- queryInterfaceContractId @AllocationV2.Allocation registry.admin allocationCid
+        assertMsg "the allocation is archived" (isNone remaining)
+        items <- query @NftAllocatedItem registry.admin
+        items === []
+  -- The second of three.
+  (allocationCid, [_, secondCid, _]) <- allocateThree "early-"
+  _ <- revoke allocationCid secondCid
+  ended allocationCid
+  holdings <- queryInterface @V2.Holding alice
+  [ holding.lock | (_, Some holding) <- holdings ] === [None, None]
+
+  (lateCid, [lateFirstCid, _, lateThirdCid]) <- allocateThree "late-"
+  passTime (days 2)
+  _ <- moveItem adapter alice bob lateThirdCid
+  _ <- revoke lateCid lateFirstCid
+  ended lateCid
+  bobs <- queryInterface @V2.Holding bob
+  length bobs === 1
 
 -- | An allocation of a template the executor wrote. Settling it with the registry's authority
 -- would run the executor's code as the registry, so the reference's settlement refuses it.

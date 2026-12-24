@@ -40,7 +40,6 @@
 --   acceptance that comes too late is the last of several (CIP-0112). The registry refuses such an
 --   accept, or ends the transfer with the result `TransferInstructionResult_Failed`;
 -- * only the executors of a settlement settle its batch, all of them together (CIP-0112);
--- * a holding has no `cip-133/nft-*` metadata key that the profile does not define (section 7);
 -- * the receiver can accept and reject a mint offer, and the registry can withdraw it, and the
 --   offer's `availableActions` says so; the receiver can reject a pending transfer, and the sender
 --   can withdraw it, also after its `executeBefore` (CIP-0112).
@@ -74,27 +73,32 @@
 -- * Verification by `Nft_PublicFetch` (sections 3, 8 and 9).
 -- * Transfers of whole items: the item's identity, content and `Nft` view are kept; fractions,
 --   aggregates, splits, merges, wrong inputs, another owner's item, wrong actors (also on a pending
---   transfer) and expired requests are refused, and so is a second transfer of a locked item. A
+--   transfer) and expired requests are refused, and so are a second transfer and a burn of a locked item. A
 --   registry may complete a transfer in one step, only through the receiver's acceptance, or both,
 --   and need not lock the item of a pending one.
 -- * Soulbound items: no transfer and no allocation, not even to the owner's own account.
 -- * No second holding of an item through the transfer factory or an allocation of a mint.
 -- * Burns, by the owner only, whether the owner's transfer to the burn account completes at once or leaves a burn
---   request the registry accepts. Nobody has the item afterwards.
+--   request the registry accepts. Nobody has the item afterwards. A burn of a part of an item, of
+--   two items, or at or after its `executeBefore` is refused, and so is a burn that the registry asks
+--   for alone, unless the item says `revocable = Some True`.
 -- * Revocation without the owner's authority. Nobody has the item afterwards.
--- * Content changes, and that an item locked for a transfer or an allocation refuses them.
+-- * Content changes, and that an item locked for a transfer or an allocation refuses them, and so
+--   does an item whose content is marked final, if the registry takes that mark.
 -- * Enforced uniqueness: an id is offered once, also after its offer was rejected, withdrawn or
 --   lapsed, and after its item was transferred, burned or revoked. Under `policy` the rule is an
 --   off-ledger undertaking, which the suite does not check.
+-- * A counterfeit: a holding that copies the view of a real item, made by somebody else, is refused
+--   as the input of a transfer and an allocation.
+-- * As advice, that the view of a mint offer describes the item (section 6).
 -- * Allocations, when the adapter names an allocation factory: a delivery-versus-delivery swap
---   settled by an executor; whole items only; who may allocate, settle, withdraw and cancel, also
+--   settled by an executor; several items in one allocation; whole items only; who may allocate, settle, withdraw and cancel, also
 --   with two executors and with a committed allocation, if the registry takes them; no
 --   settlement after the deadline, nor of a batch that lacks one side of a leg or does not match
 --   its allocations; an item leg settled on one side only (which must neither destroy nor copy the
 --   item), iterated settlement (refused, or settled without destroying or copying the item) and
 --   allocations of mints and burns.
--- * Custody, as advice: an item declared not revocable (`revocable = Some False`) is signed by its
---   account's parties. CIP-0133 does not ask for this: section 6 states `revocable` as intent only.
+-- * Custody: an item declared not revocable (`revocable = Some False`) is signed by its owner.
 --
 -- What it does not cover:
 --
@@ -150,6 +154,7 @@ module Nft.Profile.Conformance
 
     -- * Individual checks
   , checkMintOffer
+  , checkOfferDescription
   , checkV1MintOffer
   , checkCustody
   , checkCustodyResult
@@ -162,6 +167,7 @@ module Nft.Profile.Conformance
   , checkWholeItemTransfers
   , checkNoSplitOrMerge
   , checkSelfTransferRefused
+  , checkCounterfeitInputs
   , checkTransferActors
   , checkExpiredTransferRecovery
   , checkFactoryMint
@@ -176,6 +182,7 @@ module Nft.Profile.Conformance
   , checkUniquenessAfterRevocation
   , checkAllocationSwap
   , checkWholeItemAllocations
+  , checkSeveralItemAllocation
   , checkAllocationActors
   , checkJointExecutors
   , checkCommittedAllocation
@@ -425,8 +432,9 @@ conformanceChecks =
       (whenDeclared "the adapter declares v1MintOffers = False" (.v1MintOffers)) checkV1MintOffer
   , ConformanceCheck "instruction actors" "CIP-0112 section 4.3.2" Required always checkInstructionActors
   , ConformanceCheck "co-actors" "advice, from CIP-0112 section 4.3.2" Recommended always checkCoActors
+  , ConformanceCheck "offer description" "CIP-0133 section 6" Recommended always checkOfferDescription
   , ConformanceCheck "public fetch" "CIP-0133 sections 3, 8 and 9" Required always checkPublicFetch
-  , ConformanceCheck "custody" "advice, from CIP-0133 section 6" Recommended
+  , ConformanceCheck "custody" "CIP-0133 section 6" Required
       (whenDeclared "it applies only to items declared revocable = Some False" (\a -> a.expectedNft.revocable == Some False))
       checkCustody
   , ConformanceCheck "soulbound transfer" "CIP-0133 section 5" Required
@@ -439,11 +447,15 @@ conformanceChecks =
   , ConformanceCheck "no split or merge" "CIP-0133 section 4" Required transfers checkNoSplitOrMerge
   , ConformanceCheck "self-transfer" "advice, from CIP-0133 section 4" Recommended transfers checkSelfTransferRefused
   , ConformanceCheck "transfer actors" "CIP-0112 section 4.3.2" Required transfers checkTransferActors
+  , ConformanceCheck "counterfeit inputs" "CIP-0133 security consideration 5" Required
+      (first [transferableItems, hasFactory]) checkCounterfeitInputs
   , ConformanceCheck "transfer deadlines" "CIP-0112, TransferInstruction" Required transfers checkExpiredTransferRecovery
   , ConformanceCheck "mint through the transfer factory" "CIP-0133 sections 3 and 4" Required
       hasTransferFactory checkFactoryMint
   , ConformanceCheck "allocation swap" "CIP-0133 sections 4, 5 and 7" Required allocations checkAllocationSwap
   , ConformanceCheck "whole-item allocations" "CIP-0133 section 4" Required allocations checkWholeItemAllocations
+  , ConformanceCheck "several items in one allocation" "CIP-0112 section 4.3.8" Required
+      allocations checkSeveralItemAllocation
   , ConformanceCheck "allocation actors" "CIP-0112 section 4.3.1" Required allocations checkAllocationActors
   , ConformanceCheck "joint executors" "CIP-0112, SettlementInfo" Required allocations checkJointExecutors
   , ConformanceCheck "committed allocation" "CIP-0112, AllocationSpecification" Required
@@ -780,29 +792,43 @@ checkV1MintOffer adapter = do
   expectArchived adapter [owner] rejectedCid
   void $ onlyHolding "after a rejected V1 mint offer" owner
 
--- | Advice that goes beyond CIP-0133, which states `revocable` as intent only (section 6): an item
--- declared not revocable (`revocable = Some False`) is signed by the registry and by its account's
--- parties, so the ledger refuses any archive or move of it without them. The signatories are the
--- ledger's, reported by `Nft_PublicFetch`; the item is issued to the owner's basic account, whose
--- only party is the owner.
+-- | Section 6: an item declared not revocable (`revocable = Some False`) is signed by the registry
+-- and by its owner, so the ledger refuses any archive or move of it without them. The signatories
+-- are the ledger's, reported by `Nft_PublicFetch`.
 checkCustody : Adapter -> Script ()
 checkCustody adapter = do
   owner <- allocateParty (adapter.label <> "-custody-owner")
   holdingCid <- issue adapter owner "custody-1"
-  checkCustodyResult adapter.admin [owner] =<< publicFetch adapter owner holdingCid
+  checkCustodyResult adapter.admin owner =<< publicFetch adapter owner holdingCid
 
 -- | The custody rule (see `checkCustody`) applied to one item's `Nft_PublicFetch` result: the
 -- registry is among the signatories, and, when the item declares `revocable = Some False`, so is
--- every party of its account. For `Some True` and `None` nothing is asked of the account's parties.
-checkCustodyResult : Party -> [Party] -> Nft_PublicFetchResult -> Script ()
-checkCustodyResult admin parties result = do
+-- its owner. For `Some True` and `None` nothing is asked of the owner.
+checkCustodyResult : Party -> Party -> Nft_PublicFetchResult -> Script ()
+checkCustodyResult admin owner result = do
   expect "custody: the registry signs every item" (admin `elem` result.signatories)
   when (result.nftView.revocable == Some False) $
-    forA_ parties $ \party ->
-      expect
-        ("custody: an item declared not revocable (revocable = Some False) is signed by its account's party "
-          <> show party)
-        (party `elem` result.signatories)
+    expect
+      ("custody: an item declared not revocable (revocable = Some False) is signed by its owner " <> show owner)
+      (owner `elem` result.signatories)
+
+-- | Section 6: the view of a mint offer describes the item, so that a wallet can show it before the
+-- receiver accepts it. Its `meta` has the item's `meta`, its mode and, if declared, its `revocable`.
+checkOfferDescription : Adapter -> Script ()
+checkOfferDescription adapter = do
+  owner <- allocateParty (adapter.label <> "-offer-owner")
+  offerCid <- offerTo adapter owner "offer-1"
+  offerView <- instructionViewOf [owner] offerCid
+  holdingCid <- acceptVia adapter owner offerCid
+  holding <- holdingOf owner holdingCid
+  nft <- nftOf owner holdingCid
+  let shown key = TextMap.lookup key offerView.meta.values
+      described = (nftInstructionMeta (Metadata with values = TextMap.empty) nft).values
+  forA_ [nftModeKey, nftRevocableKey] $ \key ->
+    expectEq ("the offer's " <> key) (TextMap.lookup key described) (shown key)
+  forA_ (TextMap.toList holding.meta.values) $ \(key, value) ->
+    when (profileNamespace `T.isPrefixOf` key) $
+      expectEq ("the offer's " <> key) (Some value) (shown key)
 
 -- | CIP-0112: only the receiver account's parties accept or reject a mint offer, and only the
 -- registry withdraws it. A third party that can see the offer cannot accept, reject or withdraw it.
@@ -1017,7 +1043,7 @@ checkTransferable adapter = do
       expectNoProblems "pending transfer" $
         transferPreservesProblems (original, originalNft) (locked, lockedNft)
       when (isSome locked.lock) $
-        refuseSecondTransfer adapter "locked for a pending transfer" alice [bob] lockedCid
+        refuseSpending adapter "locked for a pending transfer" alice [bob] lockedCid
       cid <- acceptVia adapter bob instructionCid
       expectArchived adapter [alice, bob] instructionCid
       pure cid
@@ -1058,12 +1084,15 @@ checkTransferable adapter = do
           expectSameItemAt (item, itemNft) label sender backCid
           expectNoHoldings ("after: " <> label) receiver
 
--- | A locked item is not spent: its owner cannot transfer it to somebody else.
-refuseSecondTransfer : Adapter -> Text -> Party -> [Party] -> ContractId V2.Holding -> Script ()
-refuseSecondTransfer adapter state owner seers lockedCid = do
+-- | A locked item is not spent: its owner cannot transfer it to somebody else, nor burn it.
+refuseSpending : Adapter -> Text -> Party -> [Party] -> ContractId V2.Holding -> Script ()
+refuseSpending adapter state owner seers lockedCid = do
   other <- allocateParty (adapter.label <> "-second-receiver")
   mustNotExecute (adapter.admin :: owner :: seers) ("a transfer of an item that is " <> state) adapter [owner, other] =<<
     transferWith adapter [owner] =<< transferFor adapter owner other lockedCid
+  burn <- burnFor adapter owner lockedCid
+  mustNotExecute (adapter.admin :: owner :: seers) ("a burn of an item that is " <> state) adapter [owner] =<<
+    transferWith adapter [owner] burn
 
 -- | CIP-0112, `TransferFactory_Transfer`: a registry SHOULD complete a transfer in one step if
 -- every party that must authorize it acts, here the owner and the receiver. If it reports the transfer
@@ -1126,6 +1155,53 @@ checkWholeItemTransfers adapter = do
   expectEq "whole items: the owner's holdings after the refused transfers" 2 (length holdings)
   forA_ holdings $ \(_, holding) ->
     expect "whole items: a refused transfer leaves the item unlocked" (isNone holding.lock)
+
+-- | A holding that is not the registry's: its maker alone signs it, and its views copy a real item's.
+template Counterfeit
+  with
+    maker : Party
+    holding : V2.HoldingView
+    nft : NftView
+  where
+    signatory maker
+
+    interface instance V2.Holding for Counterfeit where
+      view = holding
+
+    interface instance Nft for Counterfeit where
+      view = nft
+
+-- | Security consideration 5: anyone can create a contract whose view copies a real item. The
+-- registry refuses it as the input of a transfer and an allocation, so it never signs an
+-- item in exchange for one it did not issue.
+checkCounterfeitInputs : Adapter -> Script ()
+checkCounterfeitInputs adapter = do
+  owner <- allocateParty (adapter.label <> "-fake-owner")
+  maker <- allocateParty (adapter.label <> "-fake-maker")
+  receiver <- allocateParty (adapter.label <> "-fake-receiver")
+  itemCid <- issue adapter owner "fake-1"
+  item <- holdingOf owner itemCid
+  nft <- nftOf owner itemCid
+  fakeCid <- toInterfaceContractId <$> submit maker do
+    createCmd Counterfeit with
+      maker
+      holding = item with account = basicAccount maker
+      nft
+  now <- getTime
+  when (isSome adapter.transferFactory) $
+    refusedTransfer "with a counterfeit holding as input" adapter =<<
+      transferFor adapter maker receiver fakeCid
+  when (isSome adapter.allocationFactory) $ do
+    settlement <- settlementInfo receiver "fake-1"
+    mustFail "an allocation with a counterfeit holding as input" =<<
+      allocateWith adapter AllocationInstructionV2.AllocationFactory_Allocate with
+        settlement
+        allocation = allocationSpec adapter.admin maker (Some (now `addRelTime` days 1))
+          [senderSide (itemLeg "leg" maker receiver item)]
+        requestedAt = now
+        inputHoldingCids = [fakeCid]
+        extraArgs = noExtraArgs
+        actors = [maker]
 
 -- | Section 4: CIP-0112 splits and merges holdings with a transfer to the sender's own account. An
 -- item is one indivisible holding, so a self-transfer of a fraction or of two items is refused. A
@@ -1336,7 +1412,9 @@ checkFactoryMint adapter = do
 -- | Sections 4 and 5: the owner burns an item with a transfer to the CIP-0112 burn account, which
 -- completes at once or leaves a burn request that the parties it names accept. The burn is reported
 -- with a leg to the burn account, and nobody has the item any more. Nobody else burns it, neither in
--- the owner's name nor as an item of its own.
+-- the owner's name nor as an item of its own. That includes the registry, unless the item says
+-- `revocable = Some True`. A burn follows the rules of every transfer: it is of amount `1.0` with one
+-- input holding, and it is not executed at or after its `executeBefore`.
 checkBurn : Adapter -> Script ()
 checkBurn adapter = do
   when (isNone adapter.transferFactory) $
@@ -1351,12 +1429,50 @@ checkBurn adapter = do
   expectGone "after the burn" adapter item.instrumentId
 
   otherCid <- issue adapter owner "burn-2"
-  transfer <- transferFor adapter owner owner otherCid
+  transfer <- burnFor adapter owner otherCid
   forA_ [("a stranger burning the owner's item", owner), ("a stranger burning the owner's item as its own", stranger)] $
     \(label, sender) ->
       mustNotExecute [adapter.admin, owner] label adapter [owner, stranger] =<<
-        transferWith adapter [stranger] transfer with sender = basicAccount sender; receiver = burnAccount
+        transferWith adapter [stranger] transfer with sender = basicAccount sender
   void $ onlyHolding "after a stranger's attempts to burn the item" owner
+
+  unless (adapter.expectedNft.revocable == Some True) $
+    mustNotExecute [adapter.admin, owner] "the registry burning the owner's item through the transfer factory"
+      adapter [owner] =<< transferWith adapter [adapter.admin] transfer
+  void $ onlyHolding "after the registry's attempt to burn the item" owner
+
+  -- Each attempt has its own items, because a registry may lock the item of a burn request that it
+  -- later refuses.
+  let refuseBurn name label change = do
+        burner <- allocateParty (adapter.label <> "-burn-" <> name)
+        firstCid <- issue adapter burner ("burn-" <> name <> "-1")
+        secondCid <- issue adapter burner ("burn-" <> name <> "-2")
+        burn <- burnFor adapter burner firstCid
+        mustNotExecute [adapter.admin, burner] ("a burn " <> label) adapter [burner] =<<
+          transferWith adapter [burner] (change burn secondCid)
+        held <- itemsOf burner
+        expectEq ("after a refused burn " <> label <> ": the owner's holdings") 2 (length held)
+  refuseBurn "part" "of amount 0.5" \burn _ -> burn with amount = 0.5
+  refuseBurn "more" "of amount 2.0" \burn _ -> burn with amount = 2.0
+  refuseBurn "two" "with two input holdings" \burn secondCid ->
+    burn with inputHoldingCids = burn.inputHoldingCids <> [secondCid]
+  refuseBurn "both" "of two items as amount 2.0" \burn secondCid ->
+    burn with amount = 2.0; inputHoldingCids = burn.inputHoldingCids <> [secondCid]
+  refuseBurn "late" "whose executeBefore has passed" \burn _ -> burn with executeBefore = burn.requestedAt
+
+  -- A burn request that the registry accepts too late.
+  lapsing <- allocateParty (adapter.label <> "-burn-lapsing")
+  lapsingCid <- issue adapter lapsing "burn-lapsing"
+  (requested, _) <- submitStep "burn" adapter =<< transferWith adapter [lapsing] =<< burnFor adapter lapsing lapsingCid
+  case requested.output of
+    V2.TransferInstructionResult_Pending cid -> do
+      request <- instructionViewOf [lapsing, adapter.admin] cid
+      passDeadline request
+      forA_ (take 1 (groupsFor V2.TIA_Accept request)) $ \actors ->
+        expectNotExecuted "accepting a burn request whose executeBefore has passed" adapter [lapsing] cid =<<
+          instructionVia adapter V2.TIA_Accept actors cid
+      void $ onlyHolding "after a burn request that lapsed" lapsing
+    _ -> pure ()
 
 -- | Sections 5 and 6: the registry revokes an item without the authority of the item's account's
 -- parties, and the revocation is reported as a burn. An adapter that declares
@@ -1411,6 +1527,17 @@ checkContentChange adapter = do
   afterNft <- nftOf owner newCid
   expectEq "content change: the new meta" newMeta after.meta
   expectNoProblems "content change" $ contentChangeProblems (before, beforeNft) (after, afterNft)
+
+  -- An item can be marked final with a content change. A registry may refuse the mark.
+  let finalMeta = newMeta with values = TextMap.insert nftContentFinalKey "true" newMeta.values
+  marked <- trySubmitChecked adapter =<< updateItem adapter newCid finalMeta
+  case marked of
+    Left err -> debugRaw ("refused, as it may be: marking the content of an item final: " <> err)
+    Right (finalCid, _) -> do
+      final <- holdingOf owner finalCid
+      when (isSome (TextMap.lookup nftContentFinalKey final.meta.values)) $
+        forA_ [("a content change", adapter.sampleMeta "content-1-v3"), ("a removal of the mark", newMeta)] $ \(label, meta) ->
+          mustFail (label <> " of an item whose content is final") =<< updateItem adapter finalCid meta
 
 -- | Section 7: the content of a locked holding cannot change, whether it is locked for a pending
 -- transfer or for an allocation. A registry that completes every transfer at once, or does not lock
@@ -1543,7 +1670,7 @@ checkAllocationSwap adapter = do
   aliceView.holdingCids === [lockedX]
   -- While it is locked, its owner cannot spend it.
   when (isSome adapter.transferFactory) $
-    refuseSecondTransfer adapter "allocated to a settlement" alice [bob, venue] lockedX
+    refuseSpending adapter "allocated to a settlement" alice [bob, venue] lockedX
   other <- settlementInfo venue "swap-other"
   mustFailSeeing [adapter.admin, bob, venue] "a second allocation of an allocated item" =<<
     allocateWith adapter AllocationInstructionV2.AllocationFactory_Allocate with
@@ -1600,6 +1727,64 @@ checkWholeItemAllocations adapter = do
   expectEq "after the refused allocations: the owner's holdings" (sort [firstCid, secondCid]) (sort (map fst holdings))
   -- The refusals were about the amount and the inputs: the item itself can be allocated.
   void $ allocateFor adapter alice settlement (Some (now `addRelTime` days 1)) [senderSide leg] [firstCid]
+
+-- | CIP-0112 section 4.3.8: one allocation covers all legs of its account, up to 25. Two items go to
+-- one buyer against one item of the buyer, with one allocation on each side. All of them are locked
+-- until then, settle together, and keep their identity, content and `Nft` view. An allocation of
+-- two items with the input of one is refused, and one that ends gives both back.
+checkSeveralItemAllocation : Adapter -> Script ()
+checkSeveralItemAllocation adapter = do
+  alice <- allocateParty (adapter.label <> "-bundle-alice")
+  bob <- allocateParty (adapter.label <> "-bundle-bob")
+  venue <- allocateParty (adapter.label <> "-bundle-venue")
+  sentCids <- forA ["bundle-1", "bundle-2"] $ issue adapter alice
+  paidCid <- issue adapter bob "bundle-3"
+  sent <- forA sentCids $ \cid -> (,) <$> holdingOf alice cid <*> nftOf alice cid
+  paid <- holdingOf bob paidCid
+  paidNft <- nftOf bob paidCid
+  settlement <- settlementInfo venue "bundle-1"
+  now <- getTime
+  let sentLegs = zipWith (\name (item, _) -> itemLeg name alice bob item) ["leg-1", "leg-2"] sent
+      paidLeg = itemLeg "leg-3" bob alice paid
+      deadline = Some (now `addRelTime` days 1)
+      aliceSides = map senderSide sentLegs <> [receiverSide paidLeg]
+      bobSides = map receiverSide sentLegs <> [senderSide paidLeg]
+      sameItems label items holdings = do
+        expectEq (label <> ": the number of items") (length items) (length holdings)
+        forA_ items $ \(item, itemNft) ->
+          case [ held | held@(holding, _) <- holdings, holding.instrumentId == item.instrumentId ] of
+            [held] -> expectNoProblems label (transferPreservesProblems (item, itemNft) held)
+            _ -> fail (label <> ": " <> item.instrumentId.id <> " is not held once")
+  mustFail "an allocation of two items with the holding of one" =<<
+    allocateWith adapter AllocationInstructionV2.AllocationFactory_Allocate with
+      settlement
+      allocation = allocationSpec adapter.admin alice deadline aliceSides
+      requestedAt = now
+      inputHoldingCids = take 1 sentCids
+      extraArgs = noExtraArgs
+      actors = [alice]
+  aliceAllocation <- allocateFor adapter alice settlement deadline aliceSides (reverse sentCids)
+  bobAllocation <- allocateFor adapter bob settlement deadline bobSides [paidCid]
+  locked <- itemsOf alice
+  expect "allocation of several items: every sent item is locked" (length locked == 2 && all (isSome . (.lock) . snd) locked)
+  _ <- submitStep "settlement of several items" adapter =<<
+    settleWith adapter [venue] settlement (sentLegs <> [paidLeg]) (map nonIteratedAllocation [aliceAllocation, bobAllocation])
+  sameItems "settled: the buyer's items" sent =<< itemsWithNft bob
+  sameItems "settled: the seller's item" [(paid, paidNft)] =<< itemsWithNft alice
+  forA_ [aliceAllocation, bobAllocation] $
+    expectAllocationArchived adapter [alice, bob, venue] "settlement of several items"
+
+  -- The buyer allocates both items again, and the executor cancels.
+  again <- settlementInfo venue "bundle-2"
+  bought <- map fst <$> itemsOf bob
+  let backLegs = zipWith (\name (item, _) -> itemLeg name bob alice item) ["leg-1", "leg-2"] sent
+  endingCid <- allocateFor adapter bob again deadline (map senderSide backLegs) bought
+  outcome <- finishAllocation 5 "cancel of several items" adapter AllocationV2.AA_Cancel bob venue [venue] endingCid
+  -- A registry may refuse a cancel, but if the allocation ends, every item comes back.
+  forA_ (either (const None) Some outcome) $ \_ -> do
+    sameItems "cancelled: the owner's items" sent =<< itemsWithNft bob
+    back <- itemsOf bob
+    expect "cancelled: every item is unlocked" (all (isNone . (.lock) . snd) back)
 
 -- | CIP-0112: implementations check the `actors` of every allocation and settlement choice. Nobody
 -- but the account's parties allocates its item or its receipt, and nobody allocates another owner's
@@ -2050,6 +2235,14 @@ itemsOf party = do
   let itemCids = map (coerceInterfaceContractId . fst) items
   pure [ (cid, holding) | (cid, Some holding) <- holdings, holding.account.owner == Some party, cid `elem` itemCids ]
 
+-- | The holding view and the `Nft` view of each item a party has.
+itemsWithNft : Party -> Script [(V2.HoldingView, NftView)]
+itemsWithNft party = do
+  items <- itemsOf party
+  forA items $ \(cid, holding) -> do
+    nft <- nftOf party cid
+    pure (holding, nft)
+
 -- | The number of holdings of an instrument in a party's accounts.
 copiesOf : Party -> V2.InstrumentId -> Script Int
 copiesOf party instrumentId = do
@@ -2311,14 +2504,19 @@ moveItem adapter sender receiver holdingCid = do
     TransferDone cid -> pure cid
     TransferPending instructionCid -> acceptVia adapter receiver instructionCid
 
+-- | A transfer of an item from its owner to the burn account.
+burnFor : Adapter -> Party -> ContractId V2.Holding -> Script V2.Transfer
+burnFor adapter owner holdingCid = do
+  transfer <- transferFor adapter owner owner holdingCid
+  pure transfer with receiver = burnAccount
+
 -- | Burn an item as its owner, with a transfer to the burn account, and return the holdings changes
 -- of the transaction that burned it. If the registry answers with a pending burn request, the
 -- parties it names under `TIA_Accept` in `availableActions` accept it.
 burnItem : Adapter -> Party -> ContractId V2.Holding -> Script [TransferEventsV2.EventLog_HoldingsChange]
 burnItem adapter owner holdingCid = do
-  transfer <- transferFor adapter owner owner holdingCid
   (requested, changes) <- submitStep "burn" adapter =<<
-    transferWith adapter [owner] transfer with receiver = burnAccount
+    transferWith adapter [owner] =<< burnFor adapter owner holdingCid
   (holdingCids, burned) <- followPending "burn" adapter [owner] requested.output changes
   expectEq "burn: the receiver's holdings" [] holdingCids
   pure burned

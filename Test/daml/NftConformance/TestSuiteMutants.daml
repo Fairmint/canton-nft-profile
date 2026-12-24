@@ -382,9 +382,8 @@ test_suite_refuses_revocable_without_revoke = do
 -- Custody that does not match the declaration
 -----------------------------------------------
 
--- | The suite's advice on custody, which goes beyond CIP-0133, is for an item declared not revocable
--- (`revocable = Some False`): its account's parties sign it. For `Some True` and `None` it asks
--- nothing of them, so the suite passes such an item whether or not its owner signs it. Each case takes the `Nft_PublicFetch` result
+-- | An item declared not revocable (`revocable = Some False`) is signed by its owner. For `Some True`
+-- and `None` the suite asks nothing of the owner, so the suite passes such an item whether or not its owner signs it. Each case takes the `Nft_PublicFetch` result
 -- of a reference item and changes its declaration and signatories. (`test_suite_recommendations`
 -- runs the check on items signed against their declaration.)
 test_suite_custody_follows_the_declaration : Script ()
@@ -401,11 +400,11 @@ test_suite_custody_follows_the_declaration = do
       declaring revocable signatories = result with
         nftView = result.nftView with revocable
         signatories
-      check = checkCustodyResult registry.admin [owner]
+      check = checkCustodyResult registry.admin owner
   owner `elem` ownerSigned === True
   registry.admin `elem` registrySide === True
   check (declaring (Some False) ownerSigned)
-  expectCheckFails "an item declared not revocable that its owner did not sign" "is signed by its account's party" $
+  expectCheckFails "an item declared not revocable that its owner did not sign" "is signed by its owner" $
     check (declaring (Some False) registrySide)
   forA_ [Some True, None] $ \revocable -> do
     check (declaring revocable registrySide)
@@ -439,12 +438,16 @@ data Variant
     -- ^ As `ReceiverMustAccept`, but it extends a deadline that has passed.
   | RenamesOnSelfTransfer
     -- ^ A self-transfer changes the item's content.
+  | TrustsHoldingViews
+    -- ^ The input is read through the `Holding` interface, so another party's contract will do.
   | MintsForAnyone
     -- ^ Whoever asks for a transfer from the mint account gets an item.
   | MovesSoulbound
     -- ^ Soulbound items move.
   | ForgetsBurnRequest
     -- ^ Accepting a burn request does nothing.
+  | ExtendsBurnRequest
+    -- ^ Accepting a burn request, made in time, burns the item also after the deadline.
   deriving (Eq, Show)
 
 itemContextKey : Text
@@ -510,6 +513,19 @@ template VariantFactory
             assertMsg "the choice context does not name the transfer's instrument" $
               TextMap.lookup itemContextKey arg.extraArgs.context.values == Some (AV_Text transfer.instrumentId.id)
             reference transfer
+          TrustsHoldingViews -> do
+            input <- case transfer.inputHoldingCids of
+              [cid] -> do
+                holding <- view <$> fetch cid
+                archive cid
+                pure holding
+              _ -> abort "transfer.inputHoldingCids: must name one holding"
+            assertMsg "the holding is not the sender's item" $ transfer.amount == 1.0 && isNone input.lock
+              && input.account == transfer.sender && input.instrumentId == transfer.instrumentId
+            cid <- create NftHolding with
+              admin; operators; nft = transferableRevocable; holding = input with account = transfer.receiver
+            logTransfer eventLogCid transfer [] [toInterfaceContractId cid]
+            pure (completed cid)
           MintsForAnyone | transfer.sender == mintAccount -> do
             cid <- create NftHolding with
               admin
@@ -523,8 +539,9 @@ template VariantFactory
               nft = transferableRevocable
             logMint eventLogCid transfer.receiver 1.0 transfer.instrumentId emptyMetadata [toInterfaceContractId cid]
             pure (completed cid)
-          _ | variant `elem` [BurnRequest, ForgetsBurnRequest], transfer.receiver == burnAccount -> do
-            requestCid <- create PendingBurn with admin; rulesCid; transfer; ignored = variant == ForgetsBurnRequest
+          _ | variant `elem` [BurnRequest, ForgetsBurnRequest, ExtendsBurnRequest], transfer.receiver == burnAccount -> do
+            requestCid <- create PendingBurn with
+              admin; rulesCid; transfer; ignored = variant == ForgetsBurnRequest; extended = variant == ExtendsBurnRequest
             pure V2.TransferInstructionResult with
               output = V2.TransferInstructionResult_Pending (toInterfaceContractId requestCid)
               senderChangeCids = []
@@ -539,6 +556,8 @@ template PendingBurn
     transfer : V2.Transfer
     ignored : Bool
       -- ^ Whether accepting it does nothing.
+    extended : Bool
+      -- ^ Whether accepting it extends a deadline that has passed since the request.
   where
     signatory admin, accountParties admin transfer.sender
 
@@ -555,13 +574,18 @@ template PendingBurn
       transferInstruction_acceptImpl self arg = do
         assertMsg "actors: the registry accepts a burn request" (arg.actors == [admin])
         archive self
+        now <- getTime
         if ignored
           then pure V2.TransferInstructionResult with
             output = V2.TransferInstructionResult_Completed []
             senderChangeCids = []
             meta = emptyMetadata
           else exercise (toInterfaceContractId @V2.TransferFactory rulesCid) V2.TransferFactory_Transfer with
-            transfer; actors = accountParties admin transfer.sender; extraArgs = arg.extraArgs
+            transfer = if extended && transfer.requestedAt < transfer.executeBefore && transfer.executeBefore <= now
+              then transfer with executeBefore = now `addRelTime` days 1
+              else transfer
+            actors = accountParties admin transfer.sender
+            extraArgs = arg.extraArgs
       transferInstruction_rejectImpl _ _ = abort "not supported"
       transferInstruction_withdrawImpl _ _ = abort "not supported"
 
@@ -644,9 +668,13 @@ test_suite_refuses_broken_transfer_factories = do
   refuses "ba" IgnoresSenderAmount transferable "whole items" "a transfer of amount 0.5, by its sender"
   refuses "bd" IgnoresSenderDeadline transferable "transfer" "a transfer whose executeBefore has passed, by its sender"
   refuses "bs" RenamesOnSelfTransfer transferable "no split or merge" "meta: must not change"
+  refuses "bv" TrustsHoldingViews transferableRevocable "counterfeit inputs"
+    "a transfer with a counterfeit holding as input, by its sender: the submission succeeded"
   refuses "bm" MintsForAnyone transferableRevocable "mint through the transfer factory"
     "leaves 2 active holdings of cip-133/id:nft/posters/factory-mint-1"
   refuses "bq" ForgetsBurnRequest transferable "burn" "no event has a leg of 1.0 to the burn account"
+  refuses "be" ExtendsBurnRequest transferable "burn"
+    "accepting a burn request whose executeBefore has passed: the submission succeeded"
   refuses "bb" MovesSoulbound soulbound "soulbound transfer" "soulbound: transfer by the owner: the submission succeeded"
 
 
@@ -720,6 +748,7 @@ template LooseItem
         newNft : NftView
       controller admin
       do
+        assertMsg "the content is final" (isNone (TextMap.lookup nftContentFinalKey holding.meta.values))
         newCid <- create this with nft = newNft; holding = holding with meta = newMeta
         logNftContentChange (toInterfaceContractId self) admin holding.account
           (toInterfaceContractId self) (toInterfaceContractId newCid) "new content"
@@ -808,20 +837,21 @@ looseAdapter admin nft = minimalAdapter "loose" admin nft offerMint disclosure d
       pure (toInterfaceContractId cid, item.holding)
 
 -- | What the suite recommends and the CIP does not require is a warning, and a failure for a strict
--- adapter: the owner's signature on an item declared not revocable, and the reason of a revocation.
+-- adapter: the reason of a revocation, and the description of an offer. The owner's signature on an
+-- item declared not revocable is required.
 test_suite_recommendations : Script ()
 test_suite_recommendations = do
   admin <- allocateParty "loose-registry"
   let permanent = looseAdapter admin soulboundPermanent
-  expectConforms ["custody"] permanent
-  expectWarned permanent "custody" "is signed by its account's party"
+  expectFailed permanent "custody" "is signed by its owner"
   admin <- allocateParty "loose-registry"
+  expectWarned permanent "offer description" "the offer's cip-133/nft-mode"
   let silent = (looseAdapter admin soulbound) with
         revoke = Some \cid _ -> pure Submission with
           submitters = [admin]
           disclosures = []
           commands = exerciseCmd (fromInterfaceContractId @LooseItem cid) LooseItem_RevokeSilently
-  expectConforms ["revocation reason"] silent
+  expectConforms ["offer description", "revocation reason"] silent
   expectWarned silent "revocation reason" "no event carries the reason"
 
 -- | A content change that also changes what the item declares.
@@ -857,7 +887,8 @@ test_run_reports_every_failure_and_skip = do
         strict = False
   results <- conformanceReport broken
   failedChecks results ===
-    [ "mint offer", "V1 mint offer", "allocation swap", "allocation actors", "joint executors"
+    [ "mint offer", "V1 mint offer", "allocation swap", "several items in one allocation"
+    , "allocation actors", "joint executors"
     , "allocation deadline", "one-sided settlement" ]
   warnedChecks results === ["single-step transfer"]
   skippedChecks results ===

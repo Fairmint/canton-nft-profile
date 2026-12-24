@@ -181,13 +181,13 @@ in `NftProfileReference/daml/Nft/Profile/Reference.daml`;
 contract named in a context is also untrusted input on the ledger: the package fetches it as its own
 template and checks it belongs to the registry.
 
-| Request                                                | `choiceContextData.values`                                                                                                                          | `disclosedContracts`                                                                                 |
-| ------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| transfer factory (V1, V2)                              | none, or `nft-profile-reference/preapproval` when the receiver has pre-approved the transfer; the rules contract is the factory and the event log   | the rules, and the pre-approval that the context names                                               |
-| transfer instruction accept, reject, withdraw (V1, V2) | `nft-profile-reference/rules`: the rules                                                                                                            | the rules, and the locked holding of a pending transfer while it is active (a mint offer locks none) |
-| allocation factory                                     | none                                                                                                                                                | the rules                                                                                            |
-| settlement factory                                     | none: `SettlementFactory_SettleBatch` builds the context, `nft-profile-reference/rules` and `nft-profile-reference/settlement-batch`, on the ledger | the rules, and each allocation's locked holding and allocated item, which the executors do not see   |
-| allocation withdraw, cancel                            | `nft-profile-reference/rules`                                                                                                                       | the rules, the locked holding and the allocated item                                                 |
+| Request                                                | `choiceContextData.values`                                                                                                                          | `disclosedContracts`                                                                                      |
+| ------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| transfer factory (V1, V2)                              | none, or `nft-profile-reference/preapproval` when the receiver has pre-approved the transfer; the rules contract is the factory and the event log   | the rules, and the pre-approval that the context names                                                    |
+| transfer instruction accept, reject, withdraw (V1, V2) | `nft-profile-reference/rules`: the rules                                                                                                            | the rules, and the locked holding of a pending transfer while it is active (a mint offer locks none)      |
+| allocation factory                                     | none                                                                                                                                                | the rules                                                                                                 |
+| settlement factory                                     | none: `SettlementFactory_SettleBatch` builds the context, `nft-profile-reference/rules` and `nft-profile-reference/settlement-batch`, on the ledger | the rules, and the locked holdings and allocated items of each allocation, which the executors do not see |
+| allocation withdraw, cancel                            | `nft-profile-reference/rules`                                                                                                                       | the rules, the locked holdings and the allocated items                                                    |
 
 The server never serves `nft-profile-reference/settlement-batch`: the batch proof exists only inside
 `SettlementFactory_SettleBatch`, and an `Allocation_Settle` exercised directly is refused.
@@ -259,8 +259,8 @@ ledger still decides everything else, such as the requested times and the actors
   the ledger, whose clock may differ. It also refuses a V1 transfer from an account with another
   provider, because a V1 transfer acts as the sender alone; such an account needs V2.
 - The allocation factory refuses an instrument of another admin, legs that name no item of this
-  registry, more than one input, an input that is not an active item of this registry or that no leg
-  names, and a soulbound item.
+  registry, more inputs than items sent, an input that is not an active item of this registry or
+  that no leg names, a soulbound item, and items of different rules contracts.
 - The transfer, allocation and settlement factories refuse items and allocations whose operators are
   not those of the registry's rules (see above).
 - The settlement factory refuses an allocation that is not an active one of this registry or that is

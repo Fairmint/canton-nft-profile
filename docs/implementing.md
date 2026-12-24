@@ -16,7 +16,7 @@ already have a token template and want it to be a conforming item.
 | --------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
 | Art, tickets, badges, certificates, licences or game items with your own attributes                                                     | Use `NftProfileReference` as it is. See [issuing.md](issuing.md)         |
 | The same, with your own rules about who may issue, claim or buy                                                                         | Use it as it is, and put your rules in a separate template that calls it |
-| A change to what the reference itself allows, such as a freeze of the content                                                           | Fork it                                                                  |
+| A change to what the reference itself allows, such as a lock held by another party                                                      | Fork it                                                                  |
 | An asset that already has its own template and fields, or rules that differ widely, such as a certificate that is also a register entry | Write your own templates on the interfaces and `NftProfileUtils`         |
 
 The more you change, the more you prove yourself. The reference's users can read one published trust
@@ -28,14 +28,15 @@ document and check one package id. Users of a fork or of your own templates must
 | --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Your own attributes, such as a seat or a rarity                 | **Supported.** Metadata keys under your own DNS prefix, such as `example.com/seat`                                                                                                                                                          |
 | Sale against payment, by the issuer or an owner                 | **Supported.** Token-standard allocations. See [issuing.md](issuing.md#sell-an-item)                                                                                                                                                        |
-| Sale of a bundle                                                | **Supported.** One allocation per item sent, all settled in one batch                                                                                                                                                                       |
+| Sale of a bundle                                                | **Supported.** One allocation can send several items, each on its own leg                                                                                                                                                                   |
 | Airdrop                                                         | **Supported.** A mint offer to each receiver, who accepts it or has pre-approved the registry. See [issuing.md](issuing.md#pre-approval)                                                                                                    |
 | An offer that stays open for long                               | **Supported.** `executeBefore` is required but has no upper limit. The registry can withdraw a mint offer                                                                                                                                   |
 | A claim: whoever qualifies gets an item                         | **Recipe.** Your own template, signed by the registry, with a choice that the claimer controls and that exercises `NftRules_OfferMint`. The claimer still accepts, or pre-approves                                                          |
 | Items that arrive without a click                               | **Supported.** `NftPreapproval`, see [issuing.md](issuing.md#pre-approval). If you write your own, fetch the instruction as your own template before you accept it: an accept runs the instruction's own code with the receiver's authority |
-| Collection name, artwork or size                                | **Recipe.** Your own contract or web document. CIP-0133 leaves collection metadata out of scope                                                                                                                                             |
-| Royalties                                                       | **Not enforceable.** A venue can add a royalty payment to a settlement, but an owner can also transfer an item without payment                                                                                                              |
-| Content that can never change                                   | **Fork.** The reference lets the registry replace the content of an unlocked item, as the CIP permits. The CIP defines no key that would tell a wallet that content is final                                                                |
+| Collection name and artwork                                     | **Supported.** `cip-133/nft-collection-name` and `cip-133/nft-collection-uri` on each item. See [issuing.md](issuing.md#collection-expiry-royalty-and-final-content). The size of a collection has no key                                   |
+| An end date                                                     | **Supported, not enforced.** `cip-133/nft-expires-at`. The app that relies on the item checks it; the ledger does nothing                                                                                                                   |
+| Royalties                                                       | **Advisory.** `cip-133/nft-royalty-bps` and `cip-133/nft-royalty-recipient` say what you ask for. A venue can pay it in the settlement, but an owner can also transfer an item without payment                                              |
+| Content that can never change                                   | **Supported.** `cip-133/nft-content-final`. The reference then refuses every content change of the item. Add `cip-133/nft-content-hash` to cover the document at the URI                                                                    |
 | Burns allowed in one collection and refused in another          | **Fork**, or a second registry party. `burnsAccepted` applies to the whole registry                                                                                                                                                         |
 | A lock held by another party, for rental or collateral          | **Fork.** The registry holds every lock. For some cases a committed allocation without a deadline is enough: only its executors can end it                                                                                                  |
 | Sale of a new soulbound item against payment in one transaction | **Fork.** The reference allocates only transferable items that already exist                                                                                                                                                                |
@@ -52,15 +53,14 @@ A recipe is code that you write and review. This repository has no example of on
    new module name in the imports under `Test/` and `examples/`. If you rename the directory, change
    `multi-package.yaml` too.
 2. **Rename the keys** that start with `nft-profile-reference/` (`rulesContextKey`,
-   `preapprovalContextKey`, `settlementBatchContextKey`, `instructionModeKey`,
-   `instructionRevocableKey`). They belong to the reference.
+   `preapprovalContextKey`, `settlementBatchContextKey`). They belong to the reference.
    `grep -rn 'nft-profile-reference/' Test reference-registry` finds the tests and the server code
    that spell them out.
 3. **Keep the interface package and `NftProfileUtils` as DAR dependencies.** Do not copy the `Nft`
    interface into your package: it would get another package id, and wallets would not find your
    items.
 4. **Change the behaviour, then the comments.** The module header lists what the ledger enforces.
-   Each line is a promise to your users.
+   Your users will read it.
 5. **Run the tests**, with `npm run build` and `npm test`. `referenceAdapter` in
    `Test/daml/NftConformance/TestReference.daml` is a complete adapter. With the new import it
    drives your package.
@@ -83,19 +83,19 @@ marked "Splice" are in the DAR `splice-token-standard-utils`.
 
 ### Every item
 
-| Rule                                                                                                                                              | Interface                  | Helper                                                                                               | Conformance check                                                                                                    |
-| ------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------- | ---------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| The amount is `1.0`, the owner is set, and the id and the metadata have the right form (3, 4, 7)                                                  | `Holding` (V2)             | `nftInstrumentId` builds the id. `nftHoldingProblems` in the `ensure` clause checks the rest         | `mint offer`                                                                                                         |
-| The same template implements `Nft` (8)                                                                                                            | `Nft`                      | `nftViewProblems`: an item does not replace itself                                                   | `mint offer`, `public fetch`                                                                                         |
-| An id is never issued twice, also after a burn or a revocation (3)                                                                                | None                       | None. See `NftCollection` in the reference for a record of issued ids                                | `enforced uniqueness`, and the same `after a transfer`, `after a burn` and `after a revocation`, for `enforced` only |
-| The id names no holder and has no personal data (3)                                                                                               | None                       | `instrumentIdPrivacyProblems` finds a full party id only                                             | None                                                                                                                 |
-| A mint should be an offer that the receiver accepts (6)                                                                                           | `TransferInstruction` (V2) | `mintAccount` (Splice) is the sender                                                                 | `mint offer`, `instruction actors`; `co-actors` is advice                                                            |
-| Each created or archived holding is reported in exactly one event (5)                                                                             | `EventLog`                 | `logMint`, `logTransfer`, `logBurn`, `logMergeSplit` (Splice), `logNftRevoke`, `logNftContentChange` | Every check                                                                                                          |
-| A content change keeps everything but `meta`, and never touches a locked item (7)                                                                 | None, your own choice      | `contentChangeProblems`                                                                              | `content change`, `content change of a locked item`                                                                  |
-| A revocation should give a reason (6)                                                                                                             | None, your own choice      | `logNftRevoke`                                                                                       | `revocation`, `revocation reason`                                                                                    |
-| An independent operator should sign (6)                                                                                                           | None                       | None. See `holdingCustodians` in the reference                                                       | `public fetch` for the signatories the adapter names                                                                 |
-| An item declared not revocable should be signed by its owner. This is advice of this repository. The CIP says only that `revocable` states intent | None                       | None. See `holdingCustodians` in the reference                                                       | `custody`, which is advice                                                                                           |
-| The registry serves every choice context, and `decimals` is `0` (4, 5)                                                                            | HTTP API                   | [`reference-registry`](../reference-registry/README.md)                                              | None: off-ledger                                                                                                     |
+| Rule                                                                                                  | Interface                  | Helper                                                                                               | Conformance check                                                                                                    |
+| ----------------------------------------------------------------------------------------------------- | -------------------------- | ---------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| The amount is `1.0`, the owner is set, and the id and the metadata have the right form (3, 4, 7)      | `Holding` (V2)             | `nftInstrumentId` builds the id. `nftHoldingProblems` in the `ensure` clause checks the rest         | `mint offer`                                                                                                         |
+| The same template implements `Nft` (8)                                                                | `Nft`                      | `nftViewProblems`: an item does not replace itself                                                   | `mint offer`, `public fetch`                                                                                         |
+| An id is never issued twice, also after a burn or a revocation (3)                                    | None                       | None. See `NftCollection` in the reference for a record of issued ids                                | `enforced uniqueness`, and the same `after a transfer`, `after a burn` and `after a revocation`, for `enforced` only |
+| The id names no holder and has no personal data (3)                                                   | None                       | `instrumentIdPrivacyProblems` finds a full party id only                                             | None                                                                                                                 |
+| A mint is an offer that the receiver accepts (6)                                                      | `TransferInstruction` (V2) | `mintAccount` (Splice) is the sender                                                                 | `mint offer`, `instruction actors`; `co-actors` is advice                                                            |
+| Each created or archived holding is reported in exactly one event (5)                                 | `EventLog`                 | `logMint`, `logTransfer`, `logBurn`, `logMergeSplit` (Splice), `logNftRevoke`, `logNftContentChange` | Every check                                                                                                          |
+| A content change keeps everything but `meta`, and never touches a locked item or one marked final (7) | None, your own choice      | `contentChangeProblems`                                                                              | `content change`, `content change of a locked item`                                                                  |
+| A revocation should give a reason (6)                                                                 | None, your own choice      | `logNftRevoke`                                                                                       | `revocation`, `revocation reason`                                                                                    |
+| An independent operator may sign (6)                                                                  | None                       | None. See `holdingCustodians` in the reference                                                       | `public fetch` for the signatories the adapter names                                                                 |
+| An item declared not revocable is signed by its owner (6)                                             | None                       | None. See `holdingCustodians` in the reference                                                       | `custody`                                                                                                            |
+| The registry serves every choice context, and `decimals` is `0` (4, 5)                                | HTTP API                   | [`reference-registry`](../reference-registry/README.md)                                              | None: off-ledger                                                                                                     |
 
 ### Soulbound items
 
@@ -130,7 +130,7 @@ Optional. Only for transferable items, and the largest part of the reference:
 | Rule                                                                                                                           | Interface                         | Helper                                                           | Conformance check                                                                     |
 | ------------------------------------------------------------------------------------------------------------------------------ | --------------------------------- | ---------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
 | The receiver gets the same id, `meta` and `Nft` view, though it settles its own allocation (5)                                 | `AllocationFactory`, `Allocation` | See `NftAllocatedItem`                                           | `allocation swap`                                                                     |
-| An allocation sends one whole item, and only its authorizer allocates (4)                                                      | `AllocationFactory`               | See `allocateImpl`                                               | `whole-item allocations`, `allocation actors`                                         |
+| An allocation sends whole items, and only its authorizer allocates (4)                                                         | `AllocationFactory`               | See `allocateImpl`                                               | `whole-item allocations`, `several items in one allocation`, `allocation actors`      |
 | Only the executors settle, before the deadline, and only with both sides of each leg                                           | `SettlementFactory`, `Allocation` | `fetchAndValidateAllocations` (Splice)                           | `allocation actors`, `joint executors`, `allocation deadline`, `one-sided settlement` |
 | Its authorizer should be able to withdraw an allocation and its executors to cancel it. Then the item is free again, unchanged | `Allocation`                      | `allocationV2_cancelDefaultImpl` (Splice), `releaseAllocation`   | `allocation release`, `withdraw and cancel`, `committed allocation`                   |
 | No settlement copies or destroys an item (4)                                                                                   | `SettlementFactory`               | `fetchAndValidateAllocations` (Splice). See `NftSettlementBatch` | `one-sided settlement`, `iterated settlement`, `mint and burn allocations`            |
@@ -168,8 +168,8 @@ dependencies:
 data-dependencies:
   # The profile.
   - dars/fairmint-placeholder-splice-api-token-non-fungible-v1-0.0.1.dar
-  - dars/NftProfileUtils-v01-0.1.0.dar
-  - dars/NftProfileConformance-v01-0.1.0.dar
+  - dars/NftProfileUtils-v01-0.2.0.dar
+  - dars/NftProfileConformance-v01-0.2.0.dar
   # The Splice token standard.
   - dars/splice-api-token-metadata-v1-1.0.0.dar
   - dars/splice-api-token-holding-v1-1.0.0.dar
@@ -250,16 +250,10 @@ Each check passes, fails, warns or is skipped:
   skipped by mistake proves nothing.
 
 A report without failures is not proof of a correct implementation. The module header of
-`Conformance.daml` lists what the suite does not cover. Version 0.1.0 also has two gaps in its burn
-checks, so test these yourself if you accept burns:
-
-- It sends no invalid burn from the owner. Check that you refuse to burn a locked item, a part of an
-  item, and an item after `executeBefore`.
-- It tries a burn by a stranger, but not by the registry. Check that the registry alone cannot burn
-  a holder's item through the transfer factory, unless the item says `revocable = Some True`.
+`Conformance.daml` lists what the suite does not cover.
 
 `dpm test` prints nothing for a test that passes. To see the lines, run the script itself. For the
-cards, 6 checks pass and 30 are skipped:
+cards, 7 checks pass and 32 are skipped:
 
 ```bash
 PATH="$HOME/.dpm/bin:$PATH" dpm build
@@ -273,7 +267,7 @@ SKIPPED V1 mint offer (CIP-0056): the adapter declares v1MintOffers = False
 PASSED instruction actors (CIP-0112 section 4.3.2)
 PASSED co-actors (advice, from CIP-0112 section 4.3.2)
 PASSED public fetch (CIP-0133 sections 3, 8 and 9)
-SKIPPED custody (advice, from CIP-0133 section 6): it applies only to items declared revocable = Some False
+SKIPPED custody (CIP-0133 section 6): it applies only to items declared revocable = Some False
 SKIPPED soulbound transfer (CIP-0133 section 5): the adapter names no transferFactory
 ```
 
@@ -283,7 +277,10 @@ does.
 ## Before you publish
 
 - The suite runs your choices. It cannot show that nothing else in your code creates a holding.
-  Review that yourself, and have an independent operator sign each holding.
+  Review that yourself. An independent operator that signs each holding shows others that it cannot.
+- The suite passes an implementation that accepts any contract as the event log in the choice
+  context. Check in your code that it is yours: fetch it as your own template before you exercise
+  it. Otherwise a stranger's code runs with your registry's authority.
 - The suite does not test the registry server, accounts with a provider, or V1 transfers and
   allocations. The module header has the full list.
 - Publish the registry's and the operators' party ids and your template ids, with their package ids.

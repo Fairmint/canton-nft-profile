@@ -43,8 +43,8 @@
 --   - revoke it, only if it was issued with `revocable = Some True`
 --     (`NftHolding_Revoke`);
 --   - replace its content while it is unlocked (`NftHolding_UpdateContent`);
---   - unlock it to its owner once the transfer it is locked for has lapsed
---     (`NftTransferInstruction_Expire`);
+--   - unlock it to its owner once the transfer it is locked for has lapsed, if
+--     that transfer was opened before 0.2.0 (`NftTransferInstruction_Expire`);
 --   - complete the transfer it is locked for, which its owner opened, if the
 --     receiver has pre-approved transfers (`NftPreapproval_Accept`).
 --   Together with every operator that signs the holding now and every operator
@@ -58,11 +58,13 @@
 -- * Transfers work through CIP-0112 (V2) and CIP-0056 (V1). Allocations are
 --   CIP-0112 only: a venue that knows only CIP-0056 allocations cannot settle
 --   an item of this registry.
--- * Delivery versus payment uses CIP-0112 allocations. An allocation sends at
---   most one item; the receiver consents with a receipt allocation. Settlement
---   carries the item's content to the receiver through a registry-signed
---   `NftAllocatedItem`, so it does not depend on the order in which the
---   allocations settle. Both sides of an item leg settle in one transaction or
+-- * Delivery versus payment uses CIP-0112 allocations. An allocation sends and
+--   receives any number of items, each on its own leg; the receiver consents
+--   with an allocation of its side. Settlement carries each item's content to
+--   its receiver through a registry-signed `NftAllocatedItem`, so it does not
+--   depend on the order in which the allocations settle. The sender holds every
+--   item it allocates: an item cannot be received and passed on in one
+--   settlement. Both sides of an item leg settle in one transaction or
 --   not at all: an allocation settles only inside this registry's
 --   `SettlementFactory_SettleBatch`, which requires both sides of every leg, and
 --   `Allocation_Settle` exercised directly on one allocation is refused. Settling
@@ -109,13 +111,20 @@
 --   can act in one submission may instead use `NftRules_UpdateSettings`,
 --   `NftCollection_ReplaceOperators` and `NftHolding_ReplaceOperators`
 --   directly.
--- * A pending transfer never strands its item. The lock of a pending transfer
---   has no expiry: the item cannot be spent or changed while the instruction
---   exists, and after `executeBefore` the instruction can no longer be
---   accepted but its receiver can still reject it, its sender withdraw it, or
---   the registry expire it, each of which unlocks the item. `executeBefore` has
---   no upper limit. Revoking a locked item closes its instruction in the same
---   transaction.
+-- * A pending transfer locks its item until `executeBefore`. From then on it can
+--   no longer be accepted, and the item is free, also if the receiver's
+--   participant does not cooperate. Until then the receiver can reject it and
+--   the sender withdraw it, which unlocks the item, but each choice on the
+--   instruction needs the participants of its parties: the receiver's must have
+--   this package vetted, and those of the registry, the operators and the
+--   sender must confirm. `executeBefore` has no upper limit, so a wallet should
+--   keep it short. A transfer opened before 0.2.0 has a lock without expiry,
+--   which only ending the transfer releases.
+-- * The registry revokes a locked item with its operators alone. The transfer
+--   or allocation is closed in the same transaction if its parties'
+--   participants confirm, and otherwise later (`NftRevokedLock`). No code can
+--   revoke an item while its owner's participant has this package un-vetted:
+--   the owner sees the holding, so Canton refuses the transaction.
 -- * An allocation locks its item until the settlement deadline, or with no
 --   deadline until the allocation ends. After the deadline the item is free and
 --   the allocation can be ended without it. The authorizer can withdraw an
@@ -136,11 +145,11 @@
 --   context directly.
 module Nft.Profile.Reference where
 
-import DA.Action ((<=<))
+import DA.Action (unless, void, (<=<))
 import DA.Foldable (forA_, mapA_)
 import DA.List (dedupSort, group, sort, unique)
 import DA.Map qualified as Map
-import DA.Optional (isNone, isSome, optionalToList)
+import DA.Optional (fromOptional, isNone, isSome, listToOptional)
 import DA.Set qualified as Set
 import DA.Text qualified as T
 import DA.TextMap qualified as TextMap
@@ -184,32 +193,6 @@ itemHoldingView account item = V2.HoldingView with
   amount = 1.0
   lock = None
   meta = item.meta
-
--- | What a pending instruction's view shows of its item, so that a wallet that
--- knows only the token-standard interfaces can show it before accepting: the
--- item's `cip-133/nft-*` metadata, and its mode and `revocable` under this
--- package's own keys. `revocable` is absent if the item makes no claim.
-itemInstructionMeta : NftItem -> Metadata
-itemInstructionMeta item = Metadata with
-  values = TextMap.union
-    (TextMap.filterWithKey (\key _ -> key `elem` definedNftMetaKeys) item.meta.values)
-    (TextMap.fromList $
-      [ (instructionModeKey, case item.nft.mode of
-          NftMode_Transferable -> "transferable"
-          NftMode_Soulbound -> "soulbound") ] <>
-      [ (instructionRevocableKey, if revocable then "true" else "false")
-      | Some revocable <- [item.nft.revocable] ])
-
--- | The key of an instruction view's `meta` that holds the item's mode:
--- `transferable` or `soulbound`. Specific to this package: CIP-0133 defines no
--- metadata key for it.
-instructionModeKey : Text
-instructionModeKey = "nft-profile-reference/mode"
-
--- | The key of an instruction view's `meta` that holds the item's `revocable`:
--- `true` or `false`. Specific to this package, like `instructionModeKey`.
-instructionRevocableKey : Text
-instructionRevocableKey = "nft-profile-reference/revocable"
 
 -- | The choice-context key under which the registry's off-ledger API passes
 -- the `NftRules` contract to the transfer-instruction choices.
@@ -550,6 +533,7 @@ offerMints rules rulesCid offers suppliedCids requestedAt executeBefore reason =
         meta = reasonToMeta reason emptyMetadata
       mintItem = Some offer.item
       item = None
+      lockExpires = None
     minted <- case offer.preapprovalCid of
       None -> pure []
       Some preapprovalCid -> do
@@ -666,6 +650,10 @@ data NftRulesProposal_ApproveResult = NftRulesProposal_ApproveResult with
 -- and creates a new one. Approving is a party's signature on that
 -- `NftOperatorChange`, whose comment says what each party vouches for.
 --
+-- Before it approves, a new operator rejects every open `NftRulesProposal` of the
+-- registry that it has approved: such an approval does not expire, and the last
+-- one would create a second rules contract with its signature.
+--
 -- Not for a registry that has no operators: nobody independent vouched for the
 -- contracts it signed alone. It adds its first operators with
 -- `NftRules_UpdateSettings`, `NftCollection_ReplaceOperators` and
@@ -769,8 +757,9 @@ data NftOperatorChangeProposal_ApproveResult = NftOperatorChangeProposal_Approve
 -- stakeholders of every moved contract, so they see each move.
 --
 -- A locked item cannot move, and the registry cannot always unlock it. A
--- pending transfer ends when its receiver or sender ends it, or by
--- `NftTransferInstruction_Expire` after its `executeBefore`; an allocation's
+-- pending transfer's lock ends when its receiver or sender ends it, or at its
+-- `executeBefore` (that of a transfer opened before 0.2.0 only by
+-- `NftTransferInstruction_Expire` from then on); an allocation's
 -- lock ends when its authorizer or its executors end the allocation, or at the
 -- settlement deadline, if there is one. The registry itself can end a lock
 -- earlier only by revoking a revocable item. An owner can therefore keep its own
@@ -985,27 +974,28 @@ template NftHolding
     -- | Burn the item without the owner, which the registry may do only if it
     -- issued the item with `revocable = Some True` (section 6); such an item
     -- is in the registry's custody, so its signatories authorize the archive.
-    -- An item locked for a pending transfer or allocation is revoked together
-    -- with that transfer's instruction or that allocation, so neither is left
-    -- without its item: the instruction or allocation is closed by its own
-    -- registry-controlled choice, which carries its other signatories'
-    -- authority.
+    -- An item locked for a pending transfer or allocation is best revoked
+    -- together with it (`pending`), so that neither is left without its item.
+    -- That needs the participants of the transfer's or allocation's parties.
+    -- If one does not cooperate, leave `pending` out: the item alone is
+    -- archived, which needs only the registry and its operators, and an
+    -- `NftRevokedLock` records it. The transfer or allocation can then no longer
+    -- be accepted or settled, and the registry closes it with that record.
     nonconsuming choice NftHolding_Revoke : ()
       with
         rulesCid : ContractId NftRules
         reason : Text
           -- ^ Required. Reported as `splice.lfdecentralizedtrust.org/reason`.
         pending : Optional NftPending
-          -- ^ Required while the item is locked: the transfer or allocation it
-          -- is locked for, ended with the item. Optional once an allocation's
-          -- lock has expired.
+          -- ^ The transfer or allocation the item is locked for, to end with it.
       controller admin
       do
         case pending of
           None -> do
-            require "pending: the item is locked; name the transfer or allocation it is locked for"
-              =<< isUnlocked holding.lock
             revokeItem self this rulesCid reason
+            unlocked <- isUnlocked holding.lock
+            unless unlocked $ void $
+              create NftRevokedLock with admin; operators; holdingCid = self
           Some (NftPending_Transfer instructionCid) ->
             exercise instructionCid NftTransferInstruction_RevokeLockedItem with
               holdingCid = self; rulesCid; reason
@@ -1014,9 +1004,9 @@ template NftHolding
               holdingCid = self; rulesCid; reason
 
     -- | Replace the item's content (section 7). The new holding keeps the
-    -- instrument id, account and `Nft` view. A locked holding cannot change:
-    -- a pending transfer's lock never expires, and an allocation's lock
-    -- expires at the settlement deadline, after which it is dropped here.
+    -- instrument id, account and `Nft` view. A locked holding cannot change. A
+    -- lock whose deadline has passed is dropped. An
+    -- item marked final (`nftContentFinalKey`) cannot change either.
     choice NftHolding_UpdateContent : ContractId NftHolding
       with
         rulesCid : ContractId NftRules
@@ -1068,6 +1058,46 @@ data NftPending
   | NftPending_Allocation (ContractId NftAllocation)
   deriving (Eq, Show)
 
+-- | The record that a locked item was revoked without the transfer or
+-- allocation it was locked for. With it the registry closes what is left, once
+-- the participants of its parties confirm. The registry and the operators sign
+-- it, so only a false statement of all of them could close the transfer or
+-- allocation of an item that still exists.
+template NftRevokedLock
+  with
+    admin : Party
+    operators : [Party]
+    holdingCid : ContractId NftHolding
+      -- ^ The locked holding that was archived.
+  where
+    signatory admin, operators
+
+    -- | Close the transfer or allocation the item was locked for, and this
+    -- record with it. An allocation's other items are released.
+    nonconsuming choice NftRevokedLock_Close : ()
+      with
+        rulesCid : ContractId NftRules
+        pending : Optional NftPending
+          -- ^ `None` if it has already ended, as it can after its deadline.
+      controller admin
+      do
+        case pending of
+          None -> pure ()
+          Some (NftPending_Transfer instructionCid) ->
+            exercise instructionCid NftTransferInstruction_CloseRevoked with revokedLockCid = self
+          Some (NftPending_Allocation allocationCid) ->
+            exercise allocationCid NftAllocation_CloseRevoked with revokedLockCid = self; rulesCid
+        archive self
+
+-- | The holding a record says was revoked, if the record is signed by exactly the
+-- given registry and operators.
+revokedHolding : Party -> [Party] -> ContractId NftRevokedLock -> Update (ContractId NftHolding)
+revokedHolding admin operators revokedLockCid = do
+  revoked <- fetch revokedLockCid
+  require "revokedLockCid: is not a record of this registry and its operators"
+    (revoked.admin == admin && sort revoked.operators == sort operators)
+  pure revoked.holdingCid
+
 
 -- Transfer instructions
 ------------------------
@@ -1089,6 +1119,10 @@ template NftTransferInstruction
       -- receiver, who does not see that holding, can read what it is offered.
       -- `None` for a mint offer, and for a transfer created by a version of
       -- this package before 0.1.0.
+    lockExpires : Optional Bool
+      -- ^ `Some True` if the item's lock ends at `executeBefore`. `None` for a
+      -- mint offer, and for a transfer created before 0.2.0, whose lock has no
+      -- expiry.
   where
     signatory admin, operators, accountParties admin transfer.sender
     observer accountParties admin transfer.receiver
@@ -1144,15 +1178,27 @@ template NftTransferInstruction
         locked <- fetch holdingCid
         revokeItem holdingCid locked rulesCid reason
 
+    -- | Close a transfer whose item was revoked without it, as the
+    -- `NftRevokedLock` proves. Called through `NftRevokedLock_Close`.
+    choice NftTransferInstruction_CloseRevoked : ()
+      with
+        revokedLockCid : ContractId NftRevokedLock
+      controller admin
+      do
+        holdingCid <- revokedHolding admin operators revokedLockCid
+        require "pending: the instruction does not transfer the revoked item"
+          (transfer.inputHoldingCids == [toInterfaceContractId holdingCid])
+
     -- | Close a transfer or a mint offer that has lapsed, as the registry: from
     -- `executeBefore` on it can no longer be accepted. The item of a transfer
-    -- is unlocked in its sender's account; a mint offer issues nothing. It gives
-    -- the registry no say in where the item goes, and an idle receiver and
-    -- sender cannot keep an item locked for good.
+    -- is free by then (or, for a transfer opened before 0.2.0, is unlocked in
+    -- its sender's account); a mint offer issues nothing. It gives the registry
+    -- no say in where the item goes.
     choice NftTransferInstruction_Expire : V2.TransferInstructionResult
       with
         rulesCid : ContractId NftRules
-          -- ^ The registry's rules, as the event log.
+          -- ^ The registry's rules, as the event log. Read only for a transfer
+          -- opened before 0.2.0, whose item this unlocks.
       controller admin
       do
         require "transfer.executeBefore: the transfer has not expired" =<< isLedgerTimeGE transfer.executeBefore
@@ -1251,13 +1297,20 @@ template NftPreapproval
               values = TextMap.fromList [(rulesContextKey, AV_ContractId (toAnyContractId rulesCid))]
             meta = emptyMetadata
 
-    -- | End the pre-approval, at any time, as any one of the account's parties.
-    -- Items already received stay.
+    -- | End the pre-approval, as any one of the account's parties. Items already
+    -- received stay. The registry sees the pre-approval, so its participant must
+    -- have this package vetted; `expiresAt` ends it in any case.
     choice NftPreapproval_Cancel : ()
       with
         party : Party
       controller party
       do require "party: is not a party of the account" (party `elem` accountParties admin account)
+
+    -- | End the pre-approval as the registry, which may not want it: anyone can
+    -- create one that names it. The registry then sends an offer instead.
+    choice NftPreapproval_Dismiss : ()
+      controller admin
+      do pure ()
 
 -- | The receiver's pre-approval, if the transfer's context names one.
 preapprovalFromContext : ExtraArgs -> Update (Optional (ContractId NftPreapproval))
@@ -1350,6 +1403,7 @@ transferImpl rules self arg = do
             transfer = t with inputHoldingCids = [toInterfaceContractId lockedCid]
             mintItem = None
             item = Some (itemOf item)
+            lockExpires = Some True
           case preapproval of
             Some preapprovalCid -> exercise preapprovalCid NftPreapproval_Accept with
               instructionCid
@@ -1368,7 +1422,7 @@ data CallSource = CalledFromV1 | CalledFromV2
   deriving (Eq, Show)
 
 -- | The view of a transfer or a mint offer. `transfer` is as requested; what the
--- item is appears in `meta` (`itemInstructionMeta`).
+-- item is appears in `meta` (`nftInstructionMeta`).
 instructionView : NftTransferInstruction -> V2.TransferInstructionView
 instructionView this = V2.TransferInstructionView with
     originalInstructionCid = None
@@ -1379,7 +1433,7 @@ instructionView this = V2.TransferInstructionView with
       , (V2.TIA_Reject, [receiverParties])
       , (V2.TIA_Withdraw, [senderParties])
       ]
-    meta = optional emptyMetadata itemInstructionMeta (optional this.item Some this.mintItem)
+    meta = optional emptyMetadata (\item -> nftInstructionMeta item.meta item.nft) (optional this.item Some this.mintItem)
   where
     senderParties = accountParties this.admin this.transfer.sender
     receiverParties = accountParties this.admin this.transfer.receiver
@@ -1415,7 +1469,7 @@ acceptImpl callSource this self arg = do
     senderChangeCids = []
     meta = transferAcceptanceTxHistoryV1ToMeta t emptyMetadata
 
--- | Rejected by the receiver account's parties, at any time.
+-- | Rejected by the receiver account's parties, before or after the deadline.
 rejectImpl
   : CallSource -> NftTransferInstruction
   -> ContractId V2.TransferInstruction -> V2.TransferInstruction_Reject
@@ -1426,7 +1480,7 @@ rejectImpl callSource this self arg = do
   returnToSender this (eventLogFromContext this.admin arg.extraArgs) "transfer rejected"
 
 -- | Withdrawn by the sender account's parties (the registry, for a mint
--- offer), at any time.
+-- offer), before or after the deadline.
 withdrawImpl
   : CallSource -> NftTransferInstruction
   -> ContractId V2.TransferInstruction -> V2.TransferInstruction_Withdraw
@@ -1437,13 +1491,15 @@ withdrawImpl callSource this self arg = do
   returnToSender this (eventLogFromContext this.admin arg.extraArgs) "transfer withdrawn"
 
 -- | Unlock the sender's item, or, for a mint offer, issue nothing, in which case
--- the event log is not read. The lock of a pending transfer has no expiry, so
--- the item is still locked here, also after the transfer's deadline.
+-- the event log is not read. From `executeBefore` on the lock has expired and the
+-- item is free (it may already have moved on), so it is left as it is, except
+-- that of a transfer opened before 0.2.0, whose lock has no expiry.
 returnToSender
   : NftTransferInstruction -> Update (ContractId TransferEventsV2.EventLog) -> Text
   -> Update V2.TransferInstructionResult
 returnToSender this getEventLog reason = do
-  if isSome this.mintItem
+  free <- if this.lockExpires == Some True then isLedgerTimeGE this.transfer.executeBefore else pure False
+  if isSome this.mintItem || free
   then
     pure V2.TransferInstructionResult with
       output = V2.TransferInstructionResult_Failed
@@ -1513,8 +1569,8 @@ template NftAllocatedItem
     ensure null (holdingProblems admin operators holding nft) && isNone holding.lock
 
 -- | A CIP-0112 allocation of this registry: an account's authorization of
--- its sides of a settlement's transfer legs. It sends at most one item, held
--- locked until settlement, and may receive any number.
+-- its sides of a settlement's transfer legs. The items it sends are held locked
+-- until settlement. They all settle, or all are released, together.
 template NftAllocation
   with
     admin : Party
@@ -1525,9 +1581,14 @@ template NftAllocation
       -- ^ When the authorizer requested the allocation: the `requestedAt` it
       -- gave. The ledger checks only that it is not in the future.
     lockedHolding : Optional (ContractId NftHolding)
-      -- ^ The item this allocation sends, locked; `None` for a receipt allocation.
+      -- ^ The first item this allocation sends, locked; `None` for an allocation
+      -- that only receives.
     allocatedItem : Optional (ContractId NftAllocatedItem)
       -- ^ That item's content for the receiver's allocation.
+    furtherItems : Optional [NftLockedItem]
+      -- ^ The other items this allocation sends, in the order of its sender
+      -- legs; `None` if there are none. Added in 0.2.0, so it is separate from
+      -- the first item.
   where
     signatory admin, operators, accountParties admin allocation.authorizer
     observer settlement.executors
@@ -1537,7 +1598,7 @@ template NftAllocation
         originalAllocationCid = None
         settlement
         allocation
-        holdingCids = map toInterfaceContractId (optionalToList lockedHolding)
+        holdingCids = [ toInterfaceContractId item.lockedHolding | item <- lockedItems this ]
         createdAt
         numIterations = 0
         expiresAt = allocation.settlementDeadline
@@ -1559,10 +1620,10 @@ template NftAllocation
           authorizerHoldingCids
           meta
 
-    -- | Revoke the revocable item this allocation has locked, ending the
-    -- allocation and its allocated item with it. Called through
-    -- `NftHolding_Revoke`; refused for another holding and for an item that is
-    -- not revocable.
+    -- | Revoke a revocable item this allocation has locked, ending the
+    -- allocation with it. Its other items are released as when it is cancelled.
+    -- Called through `NftHolding_Revoke`; refused for another holding and for an
+    -- item that is not revocable.
     choice NftAllocation_RevokeLockedItem : ()
       with
         holdingCid : ContractId NftHolding
@@ -1570,10 +1631,43 @@ template NftAllocation
         reason : Text
       controller admin
       do
-        require "pending: the allocation does not hold this item" (lockedHolding == Some holdingCid)
+        let revoked = filter (\item -> item.lockedHolding == holdingCid) (lockedItems this)
+            others = filter (\item -> item.lockedHolding /= holdingCid) (lockedItems this)
+        require "pending: the allocation does not hold this item" (not (null revoked))
         item <- fetch holdingCid
-        mapA_ archive allocatedItem
+        forA_ revoked $ \locked -> archive locked.allocatedItem
         revokeItem holdingCid item rulesCid reason
+        void $ releaseItems this others (registryEventLog admin rulesCid) "allocation ended by a revocation"
+
+    -- | Close an allocation of which an item was revoked without it, as the
+    -- `NftRevokedLock` proves, and release its other items. Called through
+    -- `NftRevokedLock_Close`.
+    choice NftAllocation_CloseRevoked : ()
+      with
+        revokedLockCid : ContractId NftRevokedLock
+        rulesCid : ContractId NftRules
+      controller admin
+      do
+        holdingCid <- revokedHolding admin operators revokedLockCid
+        let revoked = filter (\item -> item.lockedHolding == holdingCid) (lockedItems this)
+            others = filter (\item -> item.lockedHolding /= holdingCid) (lockedItems this)
+        require "pending: the allocation does not hold the revoked item" (not (null revoked))
+        forA_ revoked $ \locked -> archive locked.allocatedItem
+        void $ releaseItems this others (registryEventLog admin rulesCid) "allocation ended by a revocation"
+
+-- | An item an allocation sends.
+data NftLockedItem = NftLockedItem with
+    lockedHolding : ContractId NftHolding
+      -- ^ The item, locked.
+    allocatedItem : ContractId NftAllocatedItem
+      -- ^ Its content for the receiver's allocation.
+  deriving (Eq, Show)
+
+-- | The items an allocation sends, in the order of its sender legs.
+lockedItems : NftAllocation -> [NftLockedItem]
+lockedItems NftAllocation{lockedHolding = Some lockedHolding, allocatedItem = Some allocatedItem, furtherItems} =
+  NftLockedItem with { lockedHolding; allocatedItem } :: fromOptional [] furtherItems
+lockedItems _ = []
 
 -- | The proof that an allocation is being settled inside this registry's
 -- `SettlementFactory_SettleBatch`, which has checked that the batch holds both
@@ -1598,10 +1692,10 @@ template NftSettlementBatch
 -- | `AllocationFactory_Allocate`. The authorizer's parties allocate their
 -- account's sides of a settlement's legs, each of amount `1.0` in a
 -- conforming instrument of this registry, with a regular account on the other
--- side. An allocation that sends an item names that item's holding as its one
--- input, and the item must be transferable; the holding is locked until the
--- settlement deadline, or with no deadline until the allocation ends. A receipt
--- allocation names no holding.
+-- side. The inputs are exactly the holdings of the items it sends, in any order,
+-- and each must be transferable. Each is locked until the settlement deadline,
+-- or with no deadline until the allocation ends. An allocation that only
+-- receives names no holding.
 allocateImpl
   : NftRules -> ContractId AllocationInstructionV2.AllocationFactory -> AllocationInstructionV2.AllocationFactory_Allocate
   -> Update AllocationInstructionV2.AllocationInstructionResult
@@ -1626,50 +1720,57 @@ allocateImpl rules self arg = do
     require "transferLegSides: an item moves whole, as amount 1.0" (leg.amount == 1.0)
     require "transferLegSides: the other side must be a regular account" (isRegularAccount leg.otherside)
     require "transferLegSides: the other side must be another account" (leg.otherside /= authorizer)
-  (lockedHolding, allocatedItem) <- case (senderLegs, arg.inputHoldingCids) of
-    ([], []) -> pure (None, None)
-    ([leg], [inputCid]) -> do
-      let holdingCid = coerceContractId inputCid : ContractId NftHolding
-      item <- fetch holdingCid
-      require "inputHoldingCids: the holding is not the sent instrument in the authorizer's account"
-        (item.holding.instrumentId == V2.InstrumentId admin leg.instrumentId && item.holding.account == authorizer)
-      require "inputHoldingCids: the holding is locked" =<< isUnlocked item.holding.lock
-      require "inputHoldingCids: the holding's operators differ from the registry's"
-        (sort item.operators == sort rules.operators)
-      require "mode: a soulbound item cannot be transferred or allocated, only burned"
-        (item.nft.mode == NftMode_Transferable)
-      archive holdingCid
-      let unlocked = item.holding with lock = None
-      lockedCid <- create item with
-        holding = unlocked with
-          lock = Some V2.Lock with
-            holders = [admin]
-            expiresAt = spec.settlementDeadline
-            expiresAfter = None
-            context = Some "allocation"
-      logMergeSplit eventLogCid admin authorizer [inputCid] "lock for allocation"
-        [toInterfaceContractId lockedCid]
-      itemCid <- create NftAllocatedItem with
-        admin
-        operators = item.operators
-        settlement = arg.settlement
-        transferLegId = leg.transferLegId
-        sender = authorizer
-        receiver = leg.otherside
-        holding = unlocked
-        nft = item.nft
-      pure (Some lockedCid, Some itemCid)
-    ([_], _) -> abort "inputHoldingCids: an allocation that sends an item names exactly that item's holding"
-    ([], _) -> abort "inputHoldingCids: an allocation that only receives names no holding"
-    _ -> abort "transferLegSides: an allocation sends at most one item; allocate each item separately"
+  require "transferLegSides: an allocation sends an item once" (unique (map (.instrumentId) senderLegs))
+  require "inputHoldingCids: must name exactly the holdings of the items the allocation sends, each once"
+    (length arg.inputHoldingCids == length senderLegs)
+  inputs <- forA arg.inputHoldingCids $ \inputCid -> do
+    let holdingCid = coerceContractId inputCid : ContractId NftHolding
+    item <- fetch holdingCid
+    require "inputHoldingCids: the holding is not a sent instrument in the authorizer's account"
+      (item.admin == admin && item.holding.account == authorizer)
+    pure (item.holding.instrumentId, (holdingCid, item))
+  items <- forA senderLegs $ \leg -> do
+    (holdingCid, item) <- optional
+      (abort "inputHoldingCids: must name exactly the holdings of the items the allocation sends, each once")
+      pure
+      (lookup (V2.InstrumentId admin leg.instrumentId) inputs)
+    require "inputHoldingCids: the holding is locked" =<< isUnlocked item.holding.lock
+    require "inputHoldingCids: the holding's operators differ from the registry's"
+      (sort item.operators == sort rules.operators)
+    require "mode: a soulbound item cannot be transferred or allocated, only burned"
+      (item.nft.mode == NftMode_Transferable)
+    archive holdingCid
+    let unlocked = item.holding with lock = None
+    lockedHolding <- create item with
+      holding = unlocked with
+        lock = Some V2.Lock with
+          holders = [admin]
+          expiresAt = spec.settlementDeadline
+          expiresAfter = None
+          context = Some "allocation"
+    logMergeSplit eventLogCid admin authorizer [toInterfaceContractId holdingCid] "lock for allocation"
+      [toInterfaceContractId lockedHolding]
+    allocatedItem <- create NftAllocatedItem with
+      admin
+      operators = item.operators
+      settlement = arg.settlement
+      transferLegId = leg.transferLegId
+      sender = authorizer
+      receiver = leg.otherside
+      holding = unlocked
+      nft = item.nft
+    pure NftLockedItem with lockedHolding; allocatedItem
   allocationCid <- create NftAllocation with
     admin
     operators = rules.operators
     settlement = arg.settlement
     allocation = spec
     createdAt = arg.requestedAt
-    lockedHolding
-    allocatedItem
+    lockedHolding = (.lockedHolding) <$> listToOptional items
+    allocatedItem = (.allocatedItem) <$> listToOptional items
+    furtherItems = case items of
+      _ :: further@(_ :: _) -> Some further
+      _ -> None
   pure AllocationInstructionV2.AllocationInstructionResult with
     output = AllocationInstructionV2.AllocationInstructionResult_Completed with
       allocationCid = toInterfaceContractId allocationCid
@@ -1690,6 +1791,7 @@ settleBatchImpl
 settleBatchImpl rules self arg = do
   let admin = rules.admin
   checkActors arg.actors [arg.settlement.executors]
+  require "transferLegs: must be non-empty" (not (null arg.transferLegs))
   validated <- fetchAndValidateAllocations admin arg
   allocations <- forA validated $ \(finalized, _) -> do
     let allocationCid = coerceContractId finalized.allocationCid : ContractId NftAllocation
@@ -1703,11 +1805,11 @@ settleBatchImpl rules self arg = do
     settlement = arg.settlement
     allocationCids = [ coerceContractId finalized.allocationCid | (finalized, _) <- allocations ]
     allocatedItems = TextMap.fromList
-      [ (leg.transferLegId, itemCid)
+      [ (leg.transferLegId, item.allocatedItem)
       | (_, allocation) <- allocations
-      , Some itemCid <- [allocation.allocatedItem]
-      , leg <- allocation.allocation.transferLegSides
-      , leg.side == AllocationV2.SenderSide ]
+      , (leg, item) <- zip
+          (filter (\leg -> leg.side == AllocationV2.SenderSide) allocation.allocation.transferLegSides)
+          (lockedItems allocation) ]
   let context = ChoiceContext with
         values = TextMap.fromList
           [ (rulesContextKey, AV_ContractId (toAnyContractId self))
@@ -1726,8 +1828,8 @@ settleBatchImpl rules self arg = do
 -- | `Allocation_Settle`, by the registry and the executors before the
 -- settlement deadline, and only inside this registry's
 -- `SettlementFactory_SettleBatch`: the context must name the batch's
--- `NftSettlementBatch`, which lists this allocation. The sent item's locked
--- holding is archived, and each received item is created in the authorizer's
+-- `NftSettlementBatch`, which lists this allocation. The sent items' locked
+-- holdings are archived, and each received item is created in the authorizer's
 -- account from the `NftAllocatedItem` the batch names for its leg, keeping its
 -- instrument id, content and `Nft` view. A direct exercise on one allocation
 -- is refused, so the two sides of an item leg never settle apart.
@@ -1750,14 +1852,12 @@ settleAllocationImpl this self arg = do
         && sort batch.operators == sort this.operators
         && batch.settlement == this.settlement
         && fromInterfaceContractId @NftAllocation self `elem` batch.allocationCids )
-  inputs <- case this.lockedHolding of
-    None -> pure []
-    Some lockedCid -> do
-      locked <- fetch lockedCid
-      require "locked holding: does not match the allocation"
-        (locked.admin == admin && locked.holding.account == spec.authorizer && isSome locked.holding.lock)
-      archive lockedCid
-      pure [toInterfaceContractId lockedCid]
+  inputs <- forA (lockedItems this) $ \item -> do
+    locked <- fetch item.lockedHolding
+    require "locked holding: does not match the allocation"
+      (locked.admin == admin && locked.holding.account == spec.authorizer && isSome locked.holding.lock)
+    archive item.lockedHolding
+    pure (toInterfaceContractId item.lockedHolding)
   outputs <- forA [ leg | leg <- spec.transferLegSides, leg.side == AllocationV2.ReceiverSide ] $ \leg -> do
     itemCid <- optional
       (abort ("settlement batch: no allocated item for transfer leg " <> leg.transferLegId))
@@ -1785,25 +1885,35 @@ settleAllocationImpl this self arg = do
     authorizerHoldingCids = TextMap.fromListWithR (<>) [ (instrumentId, [cid]) | (instrumentId, cid) <- outputs ]
     meta = emptyMetadata
 
--- | End an allocation without settling it: the allocated item is ended and
--- the sent item unlocked. Once the settlement deadline has passed, the item's
--- lock has expired and the item is free (it may already have moved on), so it
--- is left as it is.
+-- | End an allocation without settling it, releasing every item it sends.
 releaseAllocation : NftAllocation -> ExtraArgs -> Text -> Update (TextMap.TextMap [ContractId V2.Holding], Metadata)
 releaseAllocation this extraArgs reason = do
-  mapA_ archive this.allocatedItem
+  unlocked <- releaseItems this (lockedItems this) (eventLogFromContext this.admin extraArgs) reason
+  pure (unlocked, emptyMetadata)
+
+-- | Release items of an allocation that is ending: end each allocated item and
+-- unlock its holding. Returns the unlocked holdings by instrument id. Once the
+-- settlement deadline has passed, the locks have expired and the items are free
+-- (they may already have moved on), so they are left as they are. The event log
+-- is read only if there is an unlocking to report.
+releaseItems
+  : NftAllocation -> [NftLockedItem] -> Update (ContractId TransferEventsV2.EventLog) -> Text
+  -> Update (TextMap.TextMap [ContractId V2.Holding])
+releaseItems this items getEventLog reason = do
+  forA_ items $ \item -> archive item.allocatedItem
   expired <- optional (pure False) isLedgerTimeGE this.allocation.settlementDeadline
-  case this.lockedHolding of
-    Some lockedCid | not expired -> do
-      eventLogCid <- eventLogFromContext this.admin extraArgs
-      locked <- fetch lockedCid
+  if expired || null items then pure TextMap.empty else do
+    eventLogCid <- getEventLog
+    unlocked <- forA items $ \item -> do
+      locked <- fetch item.lockedHolding
       require "locked holding: does not match the allocation"
         (locked.admin == this.admin && locked.holding.account == this.allocation.authorizer)
-      archive lockedCid
+      archive item.lockedHolding
       unlockedCid <- toInterfaceContractId <$> create locked with holding = locked.holding with lock = None
-      logMergeSplit eventLogCid this.admin this.allocation.authorizer [toInterfaceContractId lockedCid] reason [unlockedCid]
-      pure (TextMap.fromList [(locked.holding.instrumentId.id, [unlockedCid])], emptyMetadata)
-    _ -> pure (TextMap.empty, emptyMetadata)
+      logMergeSplit eventLogCid this.admin this.allocation.authorizer [toInterfaceContractId item.lockedHolding] reason
+        [unlockedCid]
+      pure (locked.holding.instrumentId.id, [unlockedCid])
+    pure (TextMap.fromList unlocked)
 
 
 -- Helpers
@@ -1873,15 +1983,13 @@ movedTo account holding = holding with
   account
   lock = None
 
--- | The holding locked for the registry while the transfer is pending. The lock
--- has no expiry: a wallet never sees an expired lock on an item whose
--- instruction still exists. Rejecting or withdrawing the instruction, at any
--- time, releases it.
+-- | The holding locked for the registry while the transfer can be accepted.
+-- Rejecting or withdrawing the instruction releases it earlier.
 lockedFor : V2.Transfer -> V2.HoldingView -> V2.HoldingView
 lockedFor transfer holding = holding with
   lock = Some V2.Lock with
     holders = [transfer.instrumentId.admin]
-    expiresAt = None
+    expiresAt = Some transfer.executeBefore
     expiresAfter = None
     context = Some "transfer offer"
 
@@ -1935,6 +2043,7 @@ itemProblems : Party -> NftItem -> V2.Account -> [Text]
 itemProblems admin item receiver =
   [ "item.instrumentId.admin: must be the registry" | item.instrumentId.admin /= admin ] <>
   nftHoldingProblems (itemHoldingView receiver item) <>
+  accountKeyProblems item.meta <>
   nftViewProblems item.instrumentId item.nft
 
 holdingProblems : Party -> [Party] -> V2.HoldingView -> NftView -> [Text]

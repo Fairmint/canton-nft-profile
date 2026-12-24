@@ -168,8 +168,8 @@ dependencies:
 data-dependencies:
   # The profile.
   - dars/fairmint-placeholder-splice-api-token-non-fungible-v1-0.0.1.dar
-  - dars/NftProfileUtils-v01-0.2.0.dar
-  - dars/NftProfileConformance-v01-0.2.0.dar
+  - dars/NftProfileUtils-v01-0.2.1.dar
+  - dars/NftProfileConformance-v01-0.2.1.dar
   # The Splice token standard.
   - dars/splice-api-token-metadata-v1-1.0.0.dar
   - dars/splice-api-token-holding-v1-1.0.0.dar
@@ -267,7 +267,7 @@ SKIPPED V1 mint offer (CIP-0056): the adapter declares v1MintOffers = False
 PASSED instruction actors (CIP-0112 section 4.3.2)
 PASSED co-actors (advice, from CIP-0112 section 4.3.2)
 PASSED public fetch (CIP-0133 sections 3, 8 and 9)
-SKIPPED custody (CIP-0133 section 6): it applies only to items declared revocable = Some False
+SKIPPED custody (CIP-0133 section 6, proposed amendment): it applies only to items declared revocable = Some False
 SKIPPED soulbound transfer (CIP-0133 section 5): the adapter names no transferFactory
 ```
 

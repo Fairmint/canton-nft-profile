@@ -4,7 +4,7 @@ This document says which rules of the reference implementation the ledger enforc
 reference registry server upholds, and which rest on trust in the registry and its operators. It
 also says what a wallet and a verifier must check for themselves.
 
-It describes version 0.2.0 of `NftProfileReference-v01` and `NftProfileUtils-v01`, the interface
+It describes version 0.2.1 of `NftProfileReference-v01` and `NftProfileUtils-v01`, the interface
 package `fairmint-placeholder-splice-api-token-non-fungible-v1` 0.0.1, and the server in
 [`reference-registry/`](reference-registry/README.md). It adds no requirement to the profile
 ([CIP-0133](https://github.com/canton-foundation/cips/blob/main/cip-0133/cip-0133.md)). Each claim
@@ -170,7 +170,8 @@ The limits of each choice:
   reason. If it names the transfer or allocation that a locked item is locked for, that ends with
   the item. If it names none, only the item is archived, and an `NftRevokedLock` records that.
   `NftRevokedLock_Close` uses the record once, to end the transfer or allocation of exactly that
-  item and release any other items of the allocation.
+  item and release any other items of the allocation. Until the registry does, an allocation with a
+  revoked item cannot be withdrawn, cancelled or settled. Its other items are free at its deadline.
 - **`NftHolding_UpdateContent`** replaces `meta` and keeps the instrument id, account and `Nft`
   view. It needs a reason. It is refused while the holding is locked. A lock whose deadline has
   passed counts as unlocked (`isUnlocked`) and is dropped.

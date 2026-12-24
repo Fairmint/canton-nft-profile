@@ -282,7 +282,10 @@ of its executors. A `committed` allocation without a deadline can be ended only 
 **Revoke a locked item.** Name its pending transfer or allocation in `pending`, and both end
 together. That needs the participants of the owner, and it fails while one is offline. Then leave
 `pending` out: the item alone ends, and an `NftRevokedLock` stays. Nobody can accept or settle what
-is left. Close it later with `NftRevokedLock_Close`. `test_revoke_locked_item_alone` in
+is left. Close it later with `NftRevokedLock_Close`. If you revoked several items of one allocation
+like this, close it once and name the other records in `furtherRecords`. Until then the allocation
+cannot be withdrawn. Its other items stay locked until you close it or its deadline passes.
+`test_revoke_locked_item_alone` in
 [`TestReference.daml`](../Test/daml/NftConformance/TestReference.daml) shows both steps.
 
 **You cannot always revoke at once.** The owner sees the item, so Canton refuses the revocation

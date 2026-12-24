@@ -843,10 +843,12 @@ test_revoke_locked_item_alone = do
         _ <- submitChecked adapter $ byRegistry $
           exerciseCmd (coerceContractId lockedCid : ContractId NftHolding) NftHolding_Revoke with
             rulesCid = registry.rulesCid; reason = "court order"; pending = None
-        [(revokedLockCid, _)] <- query @NftRevokedLock registry.admin
+        [(revokedLockCid, _)] <- queryFilter @NftRevokedLock registry.admin
+          (\record -> record.holdingCid == coerceContractId lockedCid)
         pure revokedLockCid
       close revokedLockCid pending = byRegistry $
-        exerciseCmd revokedLockCid NftRevokedLock_Close with rulesCid = registry.rulesCid; pending
+        exerciseCmd revokedLockCid NftRevokedLock_Close with
+          rulesCid = registry.rulesCid; pending; furtherRecords = None
       noRecordLeft = do
         records <- query @NftRevokedLock registry.admin
         records === []
@@ -892,6 +894,26 @@ test_revoke_locked_item_alone = do
   assertMsg "the other item's locked holding is replaced" (isNone kept)
   released <- queryFilter @NftHolding registry.admin (\h -> h.holding.instrumentId.id == (last legs).instrumentId)
   [ h.holding.lock | (_, h) <- released ] === [None]
+  -- Two of three items are revoked alone. The registry names both records, and the third is released.
+  threeCids <- forA ["6", "7", "8"] $ \tokenId -> issue adapter alice tokenId
+  three <- forA threeCids (holdingOf alice)
+  threeSale <- settlementInfo venue "sale of three"
+  let threeLegs = [ AllocationV2.TransferLeg item.instrumentId.id (basicAccount alice) (basicAccount bob) 1.0 item.instrumentId.id emptyMetadata | item <- three ]
+  threeCid <- allocateFor adapter alice threeSale None (map senderSide threeLegs) threeCids
+  Some allocationOfThree <- queryInterfaceContractId @AllocationV2.Allocation alice threeCid
+  let [firstCid, secondCid, _] = allocationOfThree.holdingCids
+      closeThree recordCid furtherRecords = byRegistry $ exerciseCmd recordCid NftRevokedLock_Close with
+        rulesCid = registry.rulesCid
+        pending = Some (NftPending_Allocation (coerceContractId threeCid))
+        furtherRecords
+  firstRecordCid <- revokeAlone firstCid
+  secondRecordCid <- revokeAlone secondCid
+  mustFail "closing with one of two records" (closeThree firstRecordCid None)
+  _ <- submitChecked adapter (closeThree firstRecordCid (Some [secondRecordCid]))
+  noRecordLeft
+  freed <- queryFilter @NftHolding registry.admin
+    (\h -> h.holding.instrumentId.id == (last threeLegs).instrumentId)
+  [ h.holding.lock | (_, h) <- freed ] === [None]
   -- After its deadline, the transfer that is left ends without the registry's record.
   (lateCid, lateLockedCid) <- open "5"
   lateRecordCid <- revokeAlone lateLockedCid

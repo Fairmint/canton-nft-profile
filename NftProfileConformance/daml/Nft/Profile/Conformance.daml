@@ -98,7 +98,8 @@
 --   its allocations; an item leg settled on one side only (which must neither destroy nor copy the
 --   item), iterated settlement (refused, or settled without destroying or copying the item) and
 --   allocations of mints and burns.
--- * Custody: an item declared not revocable (`revocable = Some False`) is signed by its owner.
+-- * Custody: an item declared not revocable (`revocable = Some False`) is signed by its owner. The
+--   proposed amendment to CIP-0133 requires it. The text approved on 2026-12-08 does not.
 --
 -- What it does not cover:
 --
@@ -432,9 +433,9 @@ conformanceChecks =
       (whenDeclared "the adapter declares v1MintOffers = False" (.v1MintOffers)) checkV1MintOffer
   , ConformanceCheck "instruction actors" "CIP-0112 section 4.3.2" Required always checkInstructionActors
   , ConformanceCheck "co-actors" "advice, from CIP-0112 section 4.3.2" Recommended always checkCoActors
-  , ConformanceCheck "offer description" "CIP-0133 section 6" Recommended always checkOfferDescription
+  , ConformanceCheck "offer description" "CIP-0133 section 6, proposed amendment" Recommended always checkOfferDescription
   , ConformanceCheck "public fetch" "CIP-0133 sections 3, 8 and 9" Required always checkPublicFetch
-  , ConformanceCheck "custody" "CIP-0133 section 6" Required
+  , ConformanceCheck "custody" "CIP-0133 section 6, proposed amendment" Required
       (whenDeclared "it applies only to items declared revocable = Some False" (\a -> a.expectedNft.revocable == Some False))
       checkCustody
   , ConformanceCheck "soulbound transfer" "CIP-0133 section 5" Required

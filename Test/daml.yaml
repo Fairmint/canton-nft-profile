@@ -10,9 +10,9 @@ dependencies:
   - daml-script
 data-dependencies:
   - ../NftProfileApi/.daml/dist/fairmint-placeholder-splice-api-token-non-fungible-v1-0.0.1.dar
-  - ../NftProfileUtils/.daml/dist/NftProfileUtils-v01-0.2.0.dar
-  - ../NftProfileReference/.daml/dist/NftProfileReference-v01-0.2.0.dar
-  - ../NftProfileConformance/.daml/dist/NftProfileConformance-v01-0.2.0.dar
+  - ../NftProfileUtils/.daml/dist/NftProfileUtils-v01-0.2.1.dar
+  - ../NftProfileReference/.daml/dist/NftProfileReference-v01-0.2.1.dar
+  - ../NftProfileConformance/.daml/dist/NftProfileConformance-v01-0.2.1.dar
   - ../libs/splice/daml/dars/splice-api-token-metadata-v1-1.0.0.dar
   - ../libs/splice/daml/dars/splice-api-token-holding-v1-1.0.0.dar
   - ../libs/splice/daml/dars/splice-api-token-holding-v2-1.0.0.dar

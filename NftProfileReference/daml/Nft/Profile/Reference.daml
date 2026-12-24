@@ -1073,20 +1073,26 @@ template NftRevokedLock
     signatory admin, operators
 
     -- | Close the transfer or allocation the item was locked for, and this
-    -- record with it. An allocation's other items are released.
+    -- record with it. An allocation's other items are released. If more of its
+    -- items were revoked alone, name their records too.
     nonconsuming choice NftRevokedLock_Close : ()
       with
         rulesCid : ContractId NftRules
         pending : Optional NftPending
           -- ^ `None` if it has already ended, as it can after its deadline.
+        furtherRecords : Optional [ContractId NftRevokedLock]
+          -- ^ The records of the other items of the same allocation that were
+          -- revoked alone, to close with it. Added in 0.2.1.
       controller admin
       do
         case pending of
           None -> pure ()
-          Some (NftPending_Transfer instructionCid) ->
+          Some (NftPending_Transfer instructionCid) -> do
+            require "furtherRecords: a transfer has one item" (null (fromOptional [] furtherRecords))
             exercise instructionCid NftTransferInstruction_CloseRevoked with revokedLockCid = self
           Some (NftPending_Allocation allocationCid) ->
-            exercise allocationCid NftAllocation_CloseRevoked with revokedLockCid = self; rulesCid
+            exercise allocationCid NftAllocation_CloseRevoked with revokedLockCid = self; rulesCid; furtherRecords
+        forA_ (fromOptional [] furtherRecords) archive
         archive self
 
 -- | The holding a record says was revoked, if the record is signed by exactly the
@@ -1639,19 +1645,22 @@ template NftAllocation
         revokeItem holdingCid item rulesCid reason
         void $ releaseItems this others (registryEventLog admin rulesCid) "allocation ended by a revocation"
 
-    -- | Close an allocation of which an item was revoked without it, as the
-    -- `NftRevokedLock` proves, and release its other items. Called through
-    -- `NftRevokedLock_Close`.
+    -- | Close an allocation of which items were revoked without it, as an
+    -- `NftRevokedLock` for each proves, and release its other items. Called
+    -- through `NftRevokedLock_Close`.
     choice NftAllocation_CloseRevoked : ()
       with
         revokedLockCid : ContractId NftRevokedLock
         rulesCid : ContractId NftRules
+        furtherRecords : Optional [ContractId NftRevokedLock]
+          -- ^ Added in 0.2.1.
       controller admin
       do
-        holdingCid <- revokedHolding admin operators revokedLockCid
-        let revoked = filter (\item -> item.lockedHolding == holdingCid) (lockedItems this)
-            others = filter (\item -> item.lockedHolding /= holdingCid) (lockedItems this)
-        require "pending: the allocation does not hold the revoked item" (not (null revoked))
+        holdingCids <- forA (revokedLockCid :: fromOptional [] furtherRecords) (revokedHolding admin operators)
+        let revoked = filter (\item -> item.lockedHolding `elem` holdingCids) (lockedItems this)
+            others = filter (\item -> item.lockedHolding `notElem` holdingCids) (lockedItems this)
+        require "pending: the allocation does not hold the revoked item"
+          (all (`elem` map (.lockedHolding) revoked) holdingCids)
         forA_ revoked $ \locked -> archive locked.allocatedItem
         void $ releaseItems this others (registryEventLog admin rulesCid) "allocation ended by a revocation"
 

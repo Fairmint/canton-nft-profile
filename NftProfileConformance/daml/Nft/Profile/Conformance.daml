@@ -655,12 +655,12 @@ checkMintOffer adapter = do
   let withdrawLapsed = endInstruction "withdraw a lapsed mint offer" adapter V2.TIA_Withdraw adapter.admin [owner]
   issuesNothing "a lapsed mint offer" "mint-4" $ \cid offered -> do
     accept <- acceptStep adapter owner cid
-    passDeadline offered
+    passDeadline offered.transfer
     left <- expectNotExecuted "accepting a mint offer at its executeBefore" adapter [owner] cid accept
     forA_ left withdrawLapsed
     -- If the late accept ended the offer, the withdrawal needs another one.
     when (isNone left) $ issuesNothing "a lapsed mint offer that nobody accepted" "mint-5" $ \cid offered -> do
-      passDeadline offered
+      passDeadline offered.transfer
       withdrawLapsed cid
 
   -- The same for an offer whose first of several acceptances was in time.
@@ -670,7 +670,7 @@ checkMintOffer adapter = do
   next <- acceptOneStep "accept a mint offer" adapter owner [owner] begunCid
   forA_ next $ \nextCid -> do
     accept <- acceptStep adapter owner nextCid
-    passDeadline begun
+    passDeadline begun.transfer
     _ <- expectNotExecuted "the last acceptance of a mint offer at its executeBefore" adapter [owner] nextCid accept
     after <- activeCopies adapter begun.transfer.instrumentId
     expect "a mint offer whose acceptances were not all in time: the item exists" (after <= before)
@@ -734,11 +734,12 @@ expectNotExecutedIn stepsLeft label adapter parties cid accept = do
                 instructionVia adapter V2.TIA_Accept actors nextCid
             _ -> pure (Some nextCid)
 
--- | Move the ledger's time to the instruction's `executeBefore`.
-passDeadline : V2.TransferInstructionView -> Script ()
-passDeadline instruction = do
+-- | Move the ledger's time to the transfer's `executeBefore`. For a transfer that the suite requested
+-- that is the request's own, not what a registry wrote in the pending instruction.
+passDeadline : V2.Transfer -> Script ()
+passDeadline transfer = do
   now <- getTime
-  passTime (subTime instruction.transfer.executeBefore now)
+  passTime (subTime transfer.executeBefore now)
 
 -- | CIP-0056 compatibility: a mint offer is also a V1 `TransferInstruction`, and a wallet that uses
 -- only the V1 interfaces sees it, accepts it with `TransferInstruction_Accept`, and then holds a V1
@@ -1054,7 +1055,9 @@ checkTransferable adapter = do
   -- A transfer whose executeBefore is not in the future is refused.
   now <- getTime
   late <- transferFor adapter bob alice receivedCid
-  refusedTransfer "whose executeBefore has passed" adapter late with executeBefore = now
+  refusedTransfer "whose executeBefore has passed" adapter late with
+    requestedAt = now `addRelTime` days (-1)
+    executeBefore = now
 
   -- Both accounts' parties act: the registry completes the transfer in one step, or needs two.
   outcome <- trySubmitChecked adapter =<< transferWith adapter [bob, alice] =<< transferFor adapter bob alice receivedCid
@@ -1318,19 +1321,20 @@ checkExpiredTransferRecovery adapter = do
         expectNoHoldings ("after: " <> label) bob
       start label = do
         (currentCid, _) <- onlyHolding ("before: " <> label) alice
-        started <- startTransfer label adapter =<< transferFor adapter alice bob currentCid
+        transfer <- transferFor adapter alice bob currentCid
+        started <- startTransfer label adapter transfer
         pure $ case started of
           TransferDone _ -> None
-          TransferPending cid -> Some cid
+          TransferPending cid -> Some (transfer, cid)
       -- Returns whether the late accept ended the transfer, or `None` if no transfer was pending.
       expireOnce label action actor triesLateAccept = do
         started <- start label
         case started of
           None -> pure None
-          Some instructionCid -> do
+          Some (transfer, instructionCid) -> do
             accept <- acceptStep adapter bob instructionCid
             held <- holdingsNow alice
-            passDeadline =<< instructionViewOf [alice] instructionCid
+            passDeadline transfer
             left <- if triesLateAccept
               then expectNotExecuted (label <> ": accepting a transfer at its executeBefore") adapter [alice, bob]
                 instructionCid accept
@@ -1347,12 +1351,11 @@ checkExpiredTransferRecovery adapter = do
       expireBetweenSteps = do
         let label = "a transfer whose acceptances were not all in time"
         started <- start label
-        forA_ started $ \instructionCid -> do
-          instruction <- instructionViewOf [alice] instructionCid
+        forA_ started $ \(transfer, instructionCid) -> do
           next <- acceptOneStep label adapter bob [alice, bob] instructionCid
           forA_ next $ \nextCid -> do
             accept <- acceptStep adapter bob nextCid
-            passDeadline instruction
+            passDeadline transfer
             _ <- expectNotExecuted (label <> ": the last acceptance") adapter [alice, bob] nextCid accept
             _ <- onlyHolding label alice
             expectNoHoldings label bob
@@ -1459,16 +1462,18 @@ checkBurn adapter = do
     burn with inputHoldingCids = burn.inputHoldingCids <> [secondCid]
   refuseBurn "both" "of two items as amount 2.0" \burn secondCid ->
     burn with amount = 2.0; inputHoldingCids = burn.inputHoldingCids <> [secondCid]
-  refuseBurn "late" "whose executeBefore has passed" \burn _ -> burn with executeBefore = burn.requestedAt
+  refuseBurn "late" "whose executeBefore has passed" \burn _ ->
+    burn with requestedAt = burn.requestedAt `addRelTime` days (-1); executeBefore = burn.requestedAt
 
   -- A burn request that the registry accepts too late.
   lapsing <- allocateParty (adapter.label <> "-burn-lapsing")
   lapsingCid <- issue adapter lapsing "burn-lapsing"
-  (requested, _) <- submitStep "burn" adapter =<< transferWith adapter [lapsing] =<< burnFor adapter lapsing lapsingCid
+  lapsingBurn <- burnFor adapter lapsing lapsingCid
+  (requested, _) <- submitStep "burn" adapter =<< transferWith adapter [lapsing] lapsingBurn
   case requested.output of
     V2.TransferInstructionResult_Pending cid -> do
       request <- instructionViewOf [lapsing, adapter.admin] cid
-      passDeadline request
+      passDeadline lapsingBurn
       forA_ (take 1 (groupsFor V2.TIA_Accept request)) $ \actors ->
         expectNotExecuted "accepting a burn request whose executeBefore has passed" adapter [lapsing] cid =<<
           instructionVia adapter V2.TIA_Accept actors cid
@@ -1530,15 +1535,16 @@ checkContentChange adapter = do
   expectNoProblems "content change" $ contentChangeProblems (before, beforeNft) (after, afterNft)
 
   -- An item can be marked final with a content change. A registry may refuse the mark.
-  let finalMeta = newMeta with values = TextMap.insert nftContentFinalKey "true" newMeta.values
+  let markFinal meta = meta with values = TextMap.insert nftContentFinalKey "true" meta.values
+      finalMeta = markFinal newMeta
   marked <- trySubmitChecked adapter =<< updateItem adapter newCid finalMeta
   case marked of
     Left err -> debugRaw ("refused, as it may be: marking the content of an item final: " <> err)
     Right (finalCid, _) -> do
       final <- holdingOf owner finalCid
-      when (isSome (TextMap.lookup nftContentFinalKey final.meta.values)) $
-        forA_ [("a content change", adapter.sampleMeta "content-1-v3"), ("a removal of the mark", newMeta)] $ \(label, meta) ->
-          mustFail (label <> " of an item whose content is final") =<< updateItem adapter finalCid meta
+      expectEq "marking the content of an item final: the new meta" finalMeta final.meta
+      forA_ [("a content change", markFinal (adapter.sampleMeta "content-1-v3")), ("a removal of the mark", newMeta)] $ \(label, meta) ->
+        mustFail (label <> " of an item whose content is final") =<< updateItem adapter finalCid meta
 
 -- | Section 7: the content of a locked holding cannot change, whether it is locked for a pending
 -- transfer or for an allocation. A registry that completes every transfer at once, or does not lock
@@ -1598,7 +1604,8 @@ checkEnforcedUniqueness adapter = do
   refuseReissue adapter [owner, other] "unique-withdrawn" "whose mint offer was withdrawn"
 
   lapsedCid <- offerTo adapter owner "unique-lapsed"
-  passDeadline =<< instructionViewOf [owner] lapsedCid
+  lapsed <- instructionViewOf [owner] lapsedCid
+  passDeadline lapsed.transfer
   refuseReissue adapter [owner, other] "unique-lapsed" "whose mint offer has lapsed"
 
   -- The refusals were about the ids: the registry still issues a new one.
@@ -2009,6 +2016,7 @@ finishAllocation
   : Int -> Text -> Adapter -> AllocationV2.AllocationAction -> Party -> Party -> [Party]
   -> ContractId AllocationV2.Allocation -> Script (Either Text AllocationV2.AllocationResult)
 finishAllocation stepsLeft name adapter action owner executor actors cid = do
+  before <- itemsOf owner
   outcome <- trySubmitChecked adapter =<< endAllocationVia adapter action actors cid
   case outcome of
     Left err -> pure (Left err)
@@ -2016,7 +2024,9 @@ finishAllocation stepsLeft name adapter action owner executor actors cid = do
       mandatory $ expectAllocationArchived adapter [owner, executor] name cid
       case result.output of
         AllocationV2.AllocationResult_Pending nextCid -> do
-          _ <- mandatory $ onlyHolding (name <> ": while the allocation is ending") owner
+          held <- itemsOf owner
+          mandatory $ expectEq (name <> ": the owner's items while the allocation is ending")
+            (sort (map ((.instrumentId) . snd) before)) (sort (map ((.instrumentId) . snd) held))
           views <- forA [adapter.admin, owner, executor] $ \party ->
             queryInterfaceContractId @AllocationV2.Allocation party nextCid
           case concat [ fromOptional [] (Map.lookup action next.availableActions) | next <- catOptionals views ] of

@@ -995,7 +995,9 @@ template NftHolding
             revokeItem self this rulesCid reason
             unlocked <- isUnlocked holding.lock
             unless unlocked $ void $
-              create NftRevokedLock with admin; operators; holdingCid = self
+              create NftRevokedLock with
+                admin; operators; holdingCid = self
+                lockExpiresAt = (.expiresAt) =<< holding.lock
           Some (NftPending_Transfer instructionCid) ->
             exercise instructionCid NftTransferInstruction_RevokeLockedItem with
               holdingCid = self; rulesCid; reason
@@ -1062,13 +1064,17 @@ data NftPending
 -- allocation it was locked for. With it the registry closes what is left, once
 -- the participants of its parties confirm. The registry and the operators sign
 -- it, so only a false statement of all of them could close the transfer or
--- allocation of an item that still exists.
+-- allocation of an item that still exists, and never of an item that is not
+-- revocable.
 template NftRevokedLock
   with
     admin : Party
     operators : [Party]
     holdingCid : ContractId NftHolding
       -- ^ The locked holding that was archived.
+    lockExpiresAt : Optional Time
+      -- ^ When its lock ended by itself, if it did. Until then its transfer or
+      -- allocation is still open and needs this record. Added in 0.2.1.
   where
     signatory admin, operators
 
@@ -1080,6 +1086,8 @@ template NftRevokedLock
         rulesCid : ContractId NftRules
         pending : Optional NftPending
           -- ^ `None` if it has already ended, as it can after its deadline.
+          -- Refused before that deadline, because the transfer or allocation
+          -- then needs this record to end.
         furtherRecords : Optional [ContractId NftRevokedLock]
           -- ^ The records of the other items of the same allocation that were
           -- revoked alone, to close with it. Refused unless `pending` names the
@@ -1089,7 +1097,10 @@ template NftRevokedLock
         let requireOneRecord = require "furtherRecords: only for an allocation named in pending"
               (null (fromOptional [] furtherRecords))
         case pending of
-          None -> requireOneRecord
+          None -> do
+            requireOneRecord
+            require "pending: must name the transfer or allocation, which is open until the lock's deadline"
+              =<< optional (pure False) isLedgerTimeGE lockExpiresAt
           Some (NftPending_Transfer instructionCid) -> do
             requireOneRecord
             exercise instructionCid NftTransferInstruction_CloseRevoked with revokedLockCid = self
@@ -1197,6 +1208,8 @@ template NftTransferInstruction
         holdingCid <- revokedHolding admin operators revokedLockCid
         require "pending: the instruction does not transfer the revoked item"
           (transfer.inputHoldingCids == [toInterfaceContractId holdingCid])
+        require "revocable: the item was not issued as revocable"
+          (optional False (registryCustody . (.nft)) item)
 
     -- | Close a transfer or a mint offer that has lapsed, as the registry: from
     -- `executeBefore` on it can no longer be accepted. The item of a transfer
@@ -1664,7 +1677,10 @@ template NftAllocation
             others = filter (\item -> item.lockedHolding `notElem` holdingCids) (lockedItems this)
         require "pending: the allocation does not hold the revoked item"
           (all (`elem` map (.lockedHolding) revoked) holdingCids)
-        forA_ revoked $ \locked -> archive locked.allocatedItem
+        forA_ revoked $ \locked -> do
+          allocated <- fetch locked.allocatedItem
+          require "revocable: the item was not issued as revocable" (registryCustody allocated.nft)
+          archive locked.allocatedItem
         void $ releaseItems this others (registryEventLog admin rulesCid) "allocation ended by a revocation"
 
 -- | An item an allocation sends.

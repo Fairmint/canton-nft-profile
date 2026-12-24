@@ -927,6 +927,29 @@ describe('the cost of one request', () => {
     assert.equal(ledger.most, 10);
   });
 
+  it('settles at most 100 sent items, and refuses more before it reads them', async () => {
+    const ledgerWith = (itemsPerAllocation: number) => {
+      const several = ids(4).map((id) => {
+        const sending = allocation(id, `h-${id}`, `i-${id}`);
+        sending.payload.furtherItems = ids(itemsPerAllocation - 1).map((item) => ({
+          lockedHolding: `h-${id}-${item}`,
+          allocatedItem: `i-${id}-${item}`,
+        }));
+        return sending;
+      });
+      return new CountingLedger([rules('rules-1'), ...several]);
+    };
+    const request = settlement(ids(4));
+    assert.equal((await registry(ledgerWith(25)).settlementFactory(request, true)).factoryId, 'rules-1');
+    const ledger = ledgerWith(26);
+    await rejects(
+      registry(ledger).settlementFactory(request, true),
+      400,
+      'choiceArguments.allocations: must send at most 100 items'
+    );
+    assert.equal(ledger.started, 4);
+  });
+
   it('stops reading allocations soon after the first unknown one', async () => {
     const ledger = new CountingLedger([rules('rules-1')]);
     await rejects(registry(ledger).settlementFactory(settlement(ids(100)), true), 400);

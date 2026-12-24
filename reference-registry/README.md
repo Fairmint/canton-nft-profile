@@ -289,8 +289,9 @@ supervisor or in a container you can also run `node src/main.ts` directly.
 
 **Request size.** A request names at most 100 allocations (settlement factory) or 100 items
 (allocation factory), and its body is at most 1 MiB. The server refuses a larger one before it reads
-the ledger. It reads at most 10 of a request's contracts at a time and stops soon after the first
-allocation that is not this registry's.
+the ledger. The allocations of a settlement may send at most 100 items together. The server reads at
+most 10 of a request's contracts at a time and stops soon after the first allocation that is not
+this registry's.
 
 **Ledger reads.** The server uses `GET /v2/state/ledger-end`, `POST /v2/state/active-contracts-page`
 (template filters by package name, 200 contracts a page) and

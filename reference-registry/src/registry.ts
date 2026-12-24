@@ -186,7 +186,7 @@ const CLOCK_SKEW_MS = 60_000;
  */
 const PREAPPROVALS_READ_MS = 5_000;
 
-/** The most allocations a settlement request, and the most items an allocation request, may name. */
+/** The most allocations a settlement request may name, and the most items a settlement or allocation request may send. */
 export const MAX_REQUEST_ENTRIES = 100;
 
 /** How many contracts one request reads from the ledger at the same time. */
@@ -588,6 +588,11 @@ export class Registry {
       }
       return allocation;
     });
+    // Each sent item is two contracts to read: its locked holding and its content.
+    const inputs = allocations.flatMap((allocation) => allocationInputs(allocation.payload));
+    if (inputs.length > 2 * MAX_REQUEST_ENTRIES) {
+      throw new RegistryError(400, `choiceArguments.allocations: must send at most ${MAX_REQUEST_ENTRIES} items`);
+    }
     const operatorSets = new Set(allocations.map((allocation) => operatorsKey(allocation.payload.operators)));
     if (operatorSets.size > 1) {
       throw new RegistryError(400, 'choiceArguments.allocations: the allocations belong to different rules contracts');
@@ -596,7 +601,7 @@ export class Registry {
       (allocations[0] as ActiveContract<NftAllocation>).payload.operators,
       "choiceArguments.allocations: the allocations' operators differ from the registry's; withdraw or cancel them and allocate again"
     );
-    const extra = await this.activeContracts(allocations.flatMap((allocation) => allocationInputs(allocation.payload)));
+    const extra = await this.activeContracts(inputs);
     return {
       factoryId: rules.contractId,
       choiceContext: {

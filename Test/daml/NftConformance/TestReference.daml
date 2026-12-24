@@ -867,7 +867,7 @@ test_revoke_locked_item_alone = do
   -- The registry alone cannot make such a record for an item its operators sign.
   forgedCid <- submit registry.admin do
     createCmd NftRevokedLock with
-      admin = registry.admin; operators = []; holdingCid = coerceContractId lockedCid
+      admin = registry.admin; operators = []; holdingCid = coerceContractId lockedCid; lockExpiresAt = None
   mustFailWithMessage "is not a record of this registry and its operators" (close forgedCid (transferOf instructionCid))
   submit registry.admin do archiveCmd forgedCid
   _ <- submitChecked adapter (close revokedLockCid (transferOf instructionCid))
@@ -883,6 +883,8 @@ test_revoke_locked_item_alone = do
   let [revokedCid, keptCid] = allocation.holdingCids
       allocationOf = Some (NftPending_Allocation (coerceContractId allocationCid))
   allocationLockCid <- revokeAlone revokedCid
+  -- The allocation is open and cannot end without the record, so the record stays.
+  mustFailWithMessage "must name the transfer or allocation" (close allocationLockCid None)
   mustFailWithMessage "does not transfer the revoked item" (close allocationLockCid (transferOf otherInstructionCid))
   _ <- submitChecked adapter (close allocationLockCid allocationOf)
   noRecordLeft
@@ -920,6 +922,7 @@ test_revoke_locked_item_alone = do
   -- After its deadline, the transfer that is left ends without the registry's record.
   (lateCid, lateLockedCid) <- open "5"
   lateRecordCid <- revokeAlone lateLockedCid
+  mustFailWithMessage "must name the transfer or allocation" (close lateRecordCid None)
   passTime (days 2)
   lateArgs <- instructionArgsOf registry lateCid
   _ <- submitChecked adapter Submission with
@@ -998,6 +1001,15 @@ test_revoke_path_requires_revocable = do
   mustFail "closing an owner-custody item's allocation directly" $ revokeVia $
     exerciseCmd (coerceContractId allocationCid : ContractId NftAllocation) NftAllocation_RevokeLockedItem with
       holdingCid = allocatedHolding; rulesCid = registry.rulesCid; reason = "no"
+  -- Not with a false record either, also one that the operators sign.
+  forA_ [ (coerceContractId lockedCid, NftPending_Transfer (fromInterfaceContractId instructionCid))
+        , (allocatedHolding, NftPending_Allocation (coerceContractId allocationCid)) ] $ \(falseCid, falsePending) -> do
+    falseRecordCid <- submit (actAs (registry.admin :: registry.operators)) do
+      createCmd NftRevokedLock with
+        admin = registry.admin; operators = registry.operators; holdingCid = falseCid; lockExpiresAt = None
+    mustFailWithMessage "the item was not issued as revocable" $ revokeVia $
+      exerciseCmd falseRecordCid NftRevokedLock_Close with
+        rulesCid = registry.rulesCid; pending = Some falsePending; furtherRecords = None
   forA_ [instructionCid, offerCid] $ \cid -> do
     intact <- queryInterfaceContractId @V2.TransferInstruction registry.admin cid
     assertMsg "the instruction is intact" (isSome intact)

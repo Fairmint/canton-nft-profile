@@ -146,15 +146,15 @@ export function nftMetaProblems(meta: { values: Readonly<Record<string, string>>
  * The display data among an item's `meta` values: each defined `cip-133/nft-*` key that is set and non-empty, by field.
  * Other keys are ignored. The values are the registry's text, unchecked: an image or document URI may be anything, so
  * check its scheme before loading it. There are two exceptions. Both royalty fields are left out unless both are well
- * formed, and `contentFinal` is left out unless it is `true`. `expiresAt` is kept as written, so that a value that
- * cannot be read is not taken for no expiry.
+ * formed, and `contentFinal` is left out unless it is `true`. `expiresAt` is kept as written, also if it is empty, so
+ * that a value that cannot be read is not taken for no expiry.
  */
 export function readNftContent(values: Readonly<Record<string, string>>): NftContent {
   const content: Partial<Record<NftContentField, string>> = {};
   for (const field of CONTENT_FIELDS) {
     const key = NFT_META_KEYS[field];
     const value = hasOwn(values, key) ? values[key] : undefined;
-    if (typeof value === 'string' && value !== '') content[field] = value;
+    if (typeof value === 'string' && (value !== '' || field === 'expiresAt')) content[field] = value;
   }
   const { royaltyBps = '', royaltyRecipient = '' } = content;
   if (!isRoyaltyBps(royaltyBps) || !isPartyId(royaltyRecipient)) {

@@ -170,8 +170,11 @@ The limits of each choice:
   reason. If it names the transfer or allocation that a locked item is locked for, that ends with
   the item. If it names none, only the item is archived, and an `NftRevokedLock` records that.
   `NftRevokedLock_Close` uses the record once, to end the transfer or allocation of exactly that
-  item and release any other items of the allocation. Until the registry does, an allocation with a
-  revoked item cannot be withdrawn, cancelled or settled. Its other items are free at its deadline.
+  item and release any other items of the allocation. It is refused if the item was not issued as
+  revocable, so a false record cannot end the transfer or allocation of any other item. Before the
+  lock's deadline it must name the transfer or allocation, which cannot end without it. Until the
+  registry does, an allocation with a revoked item cannot be withdrawn, cancelled or settled. Its
+  other items are free at its deadline.
 - **`NftHolding_UpdateContent`** replaces `meta` and keeps the instrument id, account and `Nft`
   view. It needs a reason. It is refused while the holding is locked. A lock whose deadline has
   passed counts as unlocked (`isUnlocked`) and is dropped.
@@ -486,7 +489,8 @@ or a changed one, can answer differently:
     knows, more than one input, an input that no leg names and a soulbound input. It does not check
     the input's lock or account, or that the other side differs from the authorizer.
   - The settlement factory refuses allocations of mixed operator sets and an allocation named twice.
-  - A request may name at most 100 allocations or items. The ledger has no such limit.
+  - A request may name at most 100 allocations or items, and the allocations of a settlement may
+    send at most 100 items together. The ledger has no such limit.
   - None checks actors, requested times or deadlines. So the server can return a factory for a
     transaction the ledger will refuse.
   - Refusing items of a withheld collection is server policy with no ledger counterpart.

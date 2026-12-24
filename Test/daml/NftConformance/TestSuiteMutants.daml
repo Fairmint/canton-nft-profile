@@ -541,7 +541,9 @@ template VariantFactory
             pure (completed cid)
           _ | variant `elem` [BurnRequest, ForgetsBurnRequest, ExtendsBurnRequest], transfer.receiver == burnAccount -> do
             requestCid <- create PendingBurn with
-              admin; rulesCid; transfer; ignored = variant == ForgetsBurnRequest; extended = variant == ExtendsBurnRequest
+              admin; rulesCid; transfer
+              ignored = variant == ForgetsBurnRequest
+              extended = variant == ExtendsBurnRequest && now < transfer.executeBefore
             pure V2.TransferInstructionResult with
               output = V2.TransferInstructionResult_Pending (toInterfaceContractId requestCid)
               senderChangeCids = []
@@ -557,7 +559,7 @@ template PendingBurn
     ignored : Bool
       -- ^ Whether accepting it does nothing.
     extended : Bool
-      -- ^ Whether accepting it extends a deadline that has passed since the request.
+      -- ^ Whether accepting it extends a deadline that has passed since then.
   where
     signatory admin, accountParties admin transfer.sender
 
@@ -581,7 +583,7 @@ template PendingBurn
             senderChangeCids = []
             meta = emptyMetadata
           else exercise (toInterfaceContractId @V2.TransferFactory rulesCid) V2.TransferFactory_Transfer with
-            transfer = if extended && transfer.requestedAt < transfer.executeBefore && transfer.executeBefore <= now
+            transfer = if extended && transfer.executeBefore <= now
               then transfer with executeBefore = now `addRelTime` days 1
               else transfer
             actors = accountParties admin transfer.sender

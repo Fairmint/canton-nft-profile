@@ -326,6 +326,10 @@ describe('instrument ids and metadata', () => {
     };
     const { values } = renderNftMetadata(content);
     assert.deepEqual(readNftContent(values), content);
+    assert.deepEqual(readNftContent({ ...META, [NFT_META_KEYS.expiresAt]: '' }), {
+      ...readNftContent(META),
+      expiresAt: '',
+    });
 
     for (const expiresAt of ['2027-02-29T00:00:00Z', '2027-01-31', '2027-01-31T24:00:00Z', '0000-01-01T00:00:00Z']) {
       assert.throws(() => renderNftMetadata({ name: 'Item', expiresAt }), /nft-expires-at must be a UTC time/);

@@ -135,6 +135,7 @@ final one: its registry issues it again.
 | `NftProfileReference-v01` | 0.2.0 | `f8feb0a537b611012a518d2b6c45ffc456f7331495848ed6ddfc6b7aa84ca027` | `fdd0f6cb518d3ee610ad01aca3e735a1d38f93c7d14c3697085be408eb6c7894` | 3.4.10 |
 | `NftProfileReference-v01` | 0.2.1 | `706011c8a3e348377aff80058af8b46580ec82ac39670f13866f07f314f6fae3` | `f2cb18c4343a937193d4d340460a9a86f30a4dbeed68f8b05e41faec2b142ba5` | 3.4.10 |
 | `NftProfileConformance-v01` | 0.1.0 | `4339e7d068c026eb845ab232962417435ad8713339421aaa244c9abdca7ef84c` | `0d73e3d0f8a19f2555bb8603ead660a3aa09588e9a08978b34ff07d28080799b` | 3.4.10 |
+| `NftProfileConformance-v01` | 0.2.0 | `5987702dce8834d536abb767c5945cbee66f68863ecd82287266648a9fd16b01` | `49b3c312b80db4c46183b3df86bb3ec0c1e9dce3744a0d558f8a74ee6b7507c3` | 3.4.10 |
 | `NftProfileConformance-v01` | 0.2.1 | `b8140b5ddd22713bdd9dd7d3907ad2fbd02f7d72cb2c580e19cead653e98a993` | `332693e8e3186be7c7b681e3af93fc1f7904101c320a96339ddf4f9533fc51d5` | 3.4.10 |
 
 To upload the reference to a participant, take the DARs from a

@@ -60,7 +60,7 @@ A recipe is code that you write and review. This repository has no example of on
    interface into your package: it would get another package id, and wallets would not find your
    items.
 4. **Change the behaviour, then the comments.** The module header lists what the ledger enforces.
-   Each line is a promise to your users.
+   Your users will read it.
 5. **Run the tests**, with `npm run build` and `npm test`. `referenceAdapter` in
    `Test/daml/NftConformance/TestReference.daml` is a complete adapter. With the new import it
    drives your package.

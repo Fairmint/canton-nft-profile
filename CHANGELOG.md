@@ -2,18 +2,15 @@
 
 This file lists what changed in the Daml packages, by version. `NftProfileUtils-v01` and
 `NftProfileReference-v01` share a version number, and the section titles below are that number. The
-two interface packages are frozen at 0.0.1. The conformance suite starts at the same number, 0.1.0,
-but may change without the other two. The registry server has none: it belongs to the packages it is
-published with. The TypeScript reader has its own number.
+two interface packages are at 0.0.1. The conformance suite and the TypeScript reader have numbers of
+their own. The registry server has none: it belongs to the packages it is published with.
 
 **0.1.0 is the first public release.** If you start with it, you need only its package ids. No
 earlier version was published publicly. Versions 0.0.1 and 0.0.2 were test versions on DevNet. They
-are described because contracts created by them may exist there, and because later versions must
-stay compatible with them. Version 0.0.3 was never deployed to a network, so it is not in the table
-below.
+are described because contracts created by them may exist there. Version 0.0.3 was never deployed to
+a network, so it is not in the table below.
 
-See [Versioning](CONTRIBUTING.md#versioning) for what a version number means and what an upgrade may
-change.
+Only the latest version is maintained. See [Versioning](CONTRIBUTING.md#versioning).
 
 ## Package ids
 

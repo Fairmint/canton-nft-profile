@@ -1,7 +1,7 @@
 # Trust boundary
 
-This document says which guarantees of the reference implementation the ledger enforces, which only
-the reference registry server upholds, and which rest on trust in the registry and its operators. It
+This document says which rules of the reference implementation the ledger enforces, which only the
+reference registry server upholds, and which rest on trust in the registry and its operators. It
 also says what a wallet and a verifier must check for themselves.
 
 It describes version 0.1.0 of `NftProfileReference-v01` and `NftProfileUtils-v01`, the interface
@@ -9,7 +9,7 @@ package `fairmint-placeholder-splice-api-token-non-fungible-v1` 0.0.1, and the s
 [`reference-registry/`](reference-registry/README.md). It adds no requirement to the profile
 ([CIP-0133](https://github.com/canton-foundation/cips/blob/main/cip-0133/cip-0133.md)). Each claim
 names the template, choice or function that makes it true, so you can check it. The code is the
-authority.
+authority. This is a description of that code, not a warranty.
 
 - [Summary](#summary)
 - [Parties and terms](#parties-and-terms)
@@ -188,8 +188,8 @@ The limits of each choice:
 
 ## What the ledger enforces
 
-The guarantees below hold for contracts of this package signed by the registry and operators you
-trust, with at least one operator independent of the registry. Without one, see
+The rules below hold for contracts of this package signed by the registry and operators you trust,
+with at least one operator independent of the registry. Without one, see
 [No independent operator](#no-independent-operator).
 
 - **Consent.** No choice of the package puts an item into an account whose parties did not consent:
@@ -225,12 +225,11 @@ trust, with at least one operator independent of the registry. Without one, see
 - **An item moves only under the operators that signed it.** The factories refuse a holding whose
   operators differ from the rules'.
 - **The receiver gets the item it was shown.** Accepting a transfer fails if the locked holding is
-  not the `item` of the instruction. A transfer created by version 0.0.2 has no `item`: its receiver
-  sees only the instrument id on the ledger. This holds for transfers and mint offers, not for a
-  settlement: an allocation that receives an item (a receipt allocation) names only the instrument
-  id. The ledger shows the buyer neither the item nor the seller's allocation, and the settlement
-  delivers the item with the content it had when the seller allocated it. The registry can change
-  the content until then. A buyer checks the item itself before it commits its payment (see
+  not the `item` of the instruction. This holds for transfers and mint offers, not for a settlement:
+  an allocation that receives an item (a receipt allocation) names only the instrument id. The
+  ledger shows the buyer neither the item nor the seller's allocation, and the settlement delivers
+  the item with the content it had when the seller allocated it. The registry can change the content
+  until then. A buyer checks the item itself before it commits its payment (see
   [Pay for an item](docs/wallets.md#pay-for-an-item)).
 - **Uniqueness.** A collection's uniqueness is declared once and never changes. In an enforced
   collection, `NftCollection` records every token id issued, and no id is issued twice through the
@@ -591,13 +590,13 @@ An item's instrument id is `{ admin, id }`, where `id` is `cip-133/id:nft/<colle
 (`nftInstrumentIdText`, `parseNftInstrumentIdText`). A collection id is non-empty and has no `/`. A
 token id is non-empty and may contain `/`. The registry assigns the id.
 
-**What the ledger guarantees for an item of this package:**
+**What the ledger enforces for an item of this package:**
 
 - `instrumentId.admin` is the contract's `admin`, which signed it (`holdingProblems`).
 - The id has the conforming form (`nftHoldingProblems`).
 - In an enforced collection, the id is never issued twice through the rules.
 
-**What it does not guarantee:**
+**What it does not enforce:**
 
 - The CIP forbids two active holdings of one instrument, and any reissue, in every collection. The
   ledger enforces that only for `NftUniqueness_Enforced`. Under `NftUniqueness_Policy` it is an
@@ -694,9 +693,9 @@ each route returns is in
 - A wallet that knows only the token-standard interfaces finds part of that in the instruction
   view's `meta`: the item's `cip-133/nft-*` keys, `nft-profile-reference/mode` (`transferable` or
   `soulbound`) and `nft-profile-reference/revocable` (`true` or `false`, absent if the item makes no
-  claim). The last two keys belong to this package, not to the CIP. If the mode is absent, as in a
-  transfer that version 0.0.2 created, the wallet knows nothing about it. The view comes from the
-  template's code, so it is only as good as the `templateId` check.
+  claim). The last two keys belong to this package, not to the CIP. If the mode is absent, the
+  wallet knows nothing about it. The view comes from the template's code, so it is only as good as
+  the `templateId` check.
 
 ## What a wallet and a verifier must trust
 

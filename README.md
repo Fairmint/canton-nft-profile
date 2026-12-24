@@ -15,7 +15,8 @@ Profile on Token Standard V2", which is approved. It contains:
 - a registry server that gives wallets what they need to accept and transfer items;
 - a TypeScript reader that turns ledger data into items for a wallet, with no dependencies.
 
-**This is a pre-1.0 reference for DevNet. It has not been audited.** Read
+**This is a pre-1.0 reference for DevNet. It has not been audited.** Only the latest version is
+maintained, and any version can change what an earlier one did. Read
 [TRUST-BOUNDARY.md](TRUST-BOUNDARY.md) before you build on it.
 
 **It is for** issuers of unique items, and for developers of wallets, indexers and venues that
@@ -136,7 +137,9 @@ with this table. Or build them: they are then in `generated/build/*/.daml/dist/`
 [`released-packages.json`](released-packages.json), and [CHANGELOG.md](CHANGELOG.md) says what
 changed.
 
-## What you can trust
+## What the ledger enforces, and what it does not
+
+This describes the code of the reference. It is not a warranty.
 
 - **Consent.** No choice of the reference puts an item into an account that did not agree to it, for
   the item or in advance.
@@ -145,8 +148,8 @@ changed.
 - **Content.** The registry can replace the content of any unlocked item without the owner.
 - **Soulbound items** cannot be transferred or settled. An item always moves whole.
 - **Uniqueness** is enforced by the ledger only in collections that declare it.
-- **An independent operator is essential.** The registry and all its operators together can create
-  contracts outside these rules. With no operator, the registry can do so alone.
+- **These rules assume an independent operator.** The registry and all its operators together can
+  create contracts outside these rules. With no operator, the registry can do so alone.
 - **The registry server is off-ledger.** It decides what it lists and answers. It cannot move an
   item.
 

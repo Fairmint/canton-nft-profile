@@ -25,7 +25,7 @@ the test that shows them.
   identity, so it can never change for an issued item.
 - **The operators** are parties that sign the registry's rules and every item with it. Their
   signature shows a verifier that an item was created by this code. Choose at least one that is
-  independent of the registry. Without one, the main guarantees in
+  independent of the registry. Without one, the main rules in
   [TRUST-BOUNDARY.md](../TRUST-BOUNDARY.md) are lost.
 
 Operators do not approve each item. But the network needs the participants of an item's signatories

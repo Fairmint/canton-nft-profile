@@ -16,7 +16,8 @@ dependency-free.
 | Accept a mint offer or a transfer | `sdk.token.v2.transfer.accept(cid, [party], registryUrl)`: V2 `TransferInstruction_Accept`                                |
 | Accept, CIP-0056 comparison       | `sdk.token.v1.transfer.accept({ transferInstructionCid, registryUrl })`: V1 `TransferInstruction_Accept`                  |
 | Send an item (listed)             | `sdk.token.v2.transfer.create({ sender, recipient, amount: '1', instrumentId, registryUrl })`                             |
-| Send an item (any)                | `TokenStandardService.getInstrumentAdmin(registryUrl)` then `.v2.transfer.createTransfer(args, registryUrl, prefetched?)` |
+| Send an item (any), or burn it    | `TokenStandardService.getInstrumentAdmin(registryUrl)` then `.v2.transfer.createTransfer(args, registryUrl, prefetched?)` |
+| Allocate items to a settlement    | `TokenStandardService.v2.allocation.createAllocation(args, registryUrl)`                                                  |
 | Submit                            | `sdk.ledger.internal.submit({ commands, actAs: [party], disclosedContracts })`                                            |
 
 The SDK's pending and holding queries are party-wide, so the adapter matches an instrument by the
@@ -62,7 +63,13 @@ same admin (one private by default, one listing the test collections), and check
    by the receiver;
 3. a soulbound item's transfer is refused by the registry (HTTP 400, through both SDK paths) and by
    the ledger when the wallet deliberately bypasses the registry by passing a transferable item's
-   factory and context as `createTransfer`'s `prefetched` argument.
+   factory and context as `createTransfer`'s `prefetched` argument;
+4. the full life of a festival ticket, from [`src/life.ts`](src/life.ts): the holder accepts it with
+   its collection, expiry and royalty details, the registry changes its content and marks it final,
+   half of it cannot be transferred, it moves to the second holder, a party with no stake in it
+   verifies it, and the second holder burns it. A soulbound badge beside it does not move. Of three
+   revocable vouchers in one allocation without a deadline, the registry revokes two one by one and
+   closes the allocation, which frees the third (needs `NftProfileReference-v01` 0.2.1).
 
 By default it loads the DAR of the version `NftProfileReference/daml.yaml` names, from
 `generated/build`. `FAIRMINT_TEST_DAR` points it at a built `NftProfileReference-v01` DAR elsewhere.

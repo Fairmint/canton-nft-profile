@@ -27,6 +27,7 @@ import { JsonApiLedger } from '../../../src/ledger.ts';
 import { Registry } from '../../../src/registry.ts';
 import { createRegistryServer } from '../../../src/server.ts';
 import { DaWalletSdkHolder, WALLET, describeError } from '../src/holder.ts';
+import { runNftLife, type LifeOptions } from '../src/life.ts';
 
 const trimmed = (url: string) => url.replace(/\/+$/, '');
 const ADMIN_LEDGER_URL = trimmed(process.env.FAIRMINT_TEST_LEDGER_API_URL ?? 'http://localhost:3975');
@@ -177,6 +178,7 @@ describe(`LocalNet: ${WALLET.name}@${WALLET.version} drives the reference regist
   const skip = reason ?? false;
 
   let admin = '';
+  let operator = '';
   let rulesCid = '';
   const servers: ReturnType<typeof createRegistryServer>[] = [];
   let privateUrl = '';
@@ -254,7 +256,7 @@ describe(`LocalNet: ${WALLET.name}@${WALLET.version} drives the reference regist
       await participant.call('POST', '/v2/packages', dar, 'application/octet-stream');
     }
     admin = await ADMIN.allocateParty('nft-registry');
-    const operator = await ADMIN.allocateParty('nft-operator');
+    operator = await ADMIN.allocateParty('nft-operator');
     for (const party of [admin, operator]) await ADMIN.grantActAs(party);
     const aliceParty = await HOLDER_PARTICIPANT.allocateParty('nft-holder-a');
     const bobParty = await HOLDER_PARTICIPANT.allocateParty('nft-holder-b');
@@ -298,11 +300,14 @@ describe(`LocalNet: ${WALLET.name}@${WALLET.version} drives the reference regist
 
     const aliceToken = await HOLDER_PARTICIPANT.walletUser(aliceParty);
     const bobToken = await HOLDER_PARTICIPANT.walletUser(bobParty);
-    const holder = (party: string, token: string, registryUrl: string) =>
+    const holder = (party: string, token: string | (() => Promise<string>), registryUrl: string) =>
       DaWalletSdkHolder.connect({ ledgerApiUrl: HOLDER_LEDGER_URL, token, party, registryUrl, log });
     alice = await holder(aliceParty, aliceToken, privateUrl);
     aliceListed = await holder(aliceParty, aliceToken, listedUrl);
-    bob = await holder(bobParty, bobToken, privateUrl);
+    // Bob's wallet gets another token for every request, as one that outlasts its tokens would.
+    const bobTokens = [bobToken, await HOLDER_PARTICIPANT.walletUser(bobParty)] as const;
+    let requests = 0;
+    bob = await holder(bobParty, async () => bobTokens[requests++ % 2 === 0 ? 0 : 1], privateUrl);
     log(`holders on ${HOLDER_LEDGER_URL}, registry admin on ${ADMIN_LEDGER_URL}`);
   });
 
@@ -482,4 +487,44 @@ describe(`LocalNet: ${WALLET.name}@${WALLET.version} drives the reference regist
       log(`step 3: ledger: ${ledger.slice(0, 300)}`);
     }
   );
+
+  it('the full life of a ticket; a badge does not move; revoked vouchers free their allocation', { skip }, async () => {
+    const verifier = await ADMIN.allocateParty('nft-verifier');
+    await ADMIN.grantActAs(verifier);
+    const credentials = { userId: ADMIN_USER_ID, token: ADMIN.token };
+    const run = (plan?: Pick<LifeOptions, 'packages' | 'synchronizerId'>) =>
+      runNftLife({
+        ledgerApiUrl: ADMIN_LEDGER_URL,
+        auth: () => credentials,
+        parties: { admin, operator, holderA: alice.party, holderB: bob.party, verifier },
+        walletA: alice,
+        walletB: bob,
+        log,
+        ...plan,
+      });
+    const life = await run();
+    steps.life = life;
+    // The rules of this suite do not accept burns yet, so the run changes that first. A second run reuses them.
+    const prepare = [
+      'accept-burns',
+      'declare-collection:harbor-lights-2027',
+      'declare-collection:harbor-lights-badges',
+      'declare-collection:harbor-lights-vouchers',
+    ];
+    assert.deepEqual(life.steps.map(({ name }) => name).slice(0, prepare.length), prepare);
+    assert.deepEqual(
+      life.steps.filter(({ refused }) => refused !== undefined).map(({ name }) => name),
+      ['update-final:ticket', 'transfer-half:ticket', 'transfer-badge:registry', 'transfer-badge:ledger']
+    );
+    const { packages, synchronizerId } = life;
+    const otherBuild = packages.map((reference) => ({ ...reference, packageId: '0'.repeat(64) }));
+    await assert.rejects(run({ packages: otherBuild, synchronizerId }), /the package the run is pinned to/);
+    await assert.rejects(run({ packages, synchronizerId: 'other::1' }), /the rules are on synchronizer/);
+    const again = await run({ packages, synchronizerId });
+    assert.deepEqual(
+      again.steps.map(({ name }) => name),
+      life.steps.map(({ name }) => name).slice(prepare.length)
+    );
+    assert.notEqual(again.ticket.instrumentId, life.ticket.instrumentId);
+  });
 });

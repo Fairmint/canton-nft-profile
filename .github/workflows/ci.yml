@@ -58,6 +58,25 @@ jobs:
       - name: Test (Daml Script, conformance suite)
         run: npm test
 
+      # `dpm test` prints nothing for a test that passes. This puts every check's result on the run's page.
+      - name: Report the conformance results of the reference
+        working-directory: generated/build/Test
+        shell: bash
+        run: |
+          export PATH="$HOME/.dpm/bin:$PATH"
+          echo "# Conformance suite against NftProfileReference-v01" >> "$GITHUB_STEP_SUMMARY"
+          for configuration in transferable transferable_revocable soulbound soulbound_permanent enforced_uniqueness; do
+            dpm script --dar .daml/dist/Test-0.0.1.dar --ide-ledger --static-time \
+              --script-name "NftConformance.TestReference:test_conformance_$configuration" > report.log 2>&1 \
+              || { cat report.log; exit 1; }
+            {
+              echo "## $configuration"
+              echo '```text'
+              grep -oE '(PASSED|FAILED|WARNING|SKIPPED) .*' report.log
+              echo '```'
+            } | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+
       - name: Upload DARs
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

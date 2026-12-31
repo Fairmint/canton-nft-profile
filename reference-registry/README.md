@@ -132,6 +132,10 @@ wallet can show an offer before it is accepted.
 | `supportedApis`                                      | Every API above for a transferable item. Only the metadata, holding and transfer-instruction APIs for a soulbound item, whose mints and burns use transfer instructions (profile CIP, section 5) |
 | `accountInputFieldsToShow`, `showAccountInputFields` | For a transferable item, `["provider", "accountId"]` and `true`: a receiver may be an account with a provider or an id, such as one at a custodian (CIP-0112, section 5.2)                       |
 
+The profile CIP also recommends that `supportedApis` names `splice-api-token-non-fungible-v1` for
+every item. The server leaves it out, because Splice has not published that package and the items
+implement a placeholder for it.
+
 `listInstruments` returns 25 items a page by default and at most 200. A larger `pageSize` is cut to
 200, and `nextPageToken` says there is more.
 

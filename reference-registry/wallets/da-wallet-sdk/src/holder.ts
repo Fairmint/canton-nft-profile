@@ -21,14 +21,27 @@ export const WALLET = {
 export interface HolderOptions {
   /** The holder's participant, for example LocalNet's app-user participant `http://localhost:2975`. */
   ledgerApiUrl: string;
-  /** A Ledger API token for a user that can act as `party` (and, for this test, nothing else). */
-  token: string;
+  /**
+   * A Ledger API token for a user that can act as `party` (and, for this test, nothing else), or a function that
+   * returns a current one. Called before every request, so that a run can outlast one token.
+   */
+  token: string | (() => Promise<string>);
   party: string;
   /** The registry's base URL, as `/registry/...` paths hang off it. */
   registryUrl: string;
   /** Where the SDK's warnings and errors go. */
   log?: (line: string) => void;
 }
+
+/** A token-standard V2 account. */
+export interface Account {
+  owner: string | null;
+  provider: string | null;
+  id: string;
+}
+
+/** The token standard's burn account: a transfer to it burns the item. */
+export const BURN_ACCOUNT: Account = { owner: null, provider: null, id: 'cip-112/burn' };
 
 /** A command and its disclosed contracts. */
 type Prepared = [command: unknown, disclosedContracts: unknown[]];
@@ -80,7 +93,7 @@ export function describeError(error: unknown): string {
 export class DaWalletSdkHolder {
   readonly party: string;
   readonly registryUrl: URL;
-  private readonly sdk: Awaited<ReturnType<typeof DaWalletSdkHolder.createSdk>>;
+  private readonly sdk: () => ReturnType<typeof DaWalletSdkHolder.createSdk>;
   private readonly service: TokenStandardService;
   private adminPromise: Promise<string> | undefined;
 
@@ -91,8 +104,8 @@ export class DaWalletSdkHolder {
     this.service = service;
   }
 
-  private static async createSdk(options: HolderOptions) {
-    const auth = { method: 'static' as const, token: options.token };
+  private static async createSdk(options: HolderOptions, token: string) {
+    const auth = { method: 'static' as const, token };
     const log = options.log ?? (() => {});
     return SDK.create({
       auth,
@@ -105,13 +118,25 @@ export class DaWalletSdkHolder {
   }
 
   static async connect(options: HolderOptions): Promise<DaWalletSdkHolder> {
-    const sdk = await DaWalletSdkHolder.createSdk(options);
+    const { token } = options;
+    const currentToken = typeof token === 'string' ? async () => token : token;
+    // The SDK takes a fixed token, so a new token needs a new SDK.
+    let sdkToken = await currentToken();
+    let created = await DaWalletSdkHolder.createSdk(options, sdkToken);
+    const sdk = async () => {
+      const next = await currentToken();
+      if (next !== sdkToken) {
+        created = await DaWalletSdkHolder.createSdk(options, next);
+        sdkToken = next;
+      }
+      return created;
+    };
     // The lower-level service that the SDK's token namespace wraps.
     const ledgerProvider = new LedgerProvider({
       baseUrl: options.ledgerApiUrl,
       accessTokenProvider: {
-        getAccessToken: async () => options.token,
-        getAuthContext: async () => ({ accessToken: options.token, userId: '' }),
+        getAccessToken: currentToken,
+        getAuthContext: async () => ({ accessToken: await currentToken(), userId: '' }),
       },
     });
     const service = new TokenStandardService(ledgerProvider, NO_REGISTRY_AUTH, false);
@@ -133,7 +158,7 @@ export class DaWalletSdkHolder {
 
   /** The pending V2 transfer instructions (mint offers and transfers) of one instrument. */
   async pendingOf(instrumentId: string): Promise<{ contractId: string; view: unknown }[]> {
-    const pending = await this.sdk.token.v2.transfer.pending(this.party);
+    const pending = await (await this.sdk()).token.v2.transfer.pending(this.party);
     const admin = await this.instrumentAdmin();
     return pending
       .filter((contract) => {
@@ -145,7 +170,7 @@ export class DaWalletSdkHolder {
 
   /** The pending V1 transfer instructions of one instrument. */
   async pendingV1Of(instrumentId: string): Promise<string[]> {
-    const pending = await this.sdk.token.v1.transfer.pending(this.party);
+    const pending = await (await this.sdk()).token.v1.transfer.pending(this.party);
     const admin = await this.instrumentAdmin();
     return pending
       .filter((contract) => {
@@ -156,8 +181,11 @@ export class DaWalletSdkHolder {
   }
 
   /** This party's holdings of one instrument, from one query, so lock states belong to one snapshot. */
-  async holdingsOf(instrumentId: string, includeLocked = false): Promise<{ contractId: string; locked: boolean }[]> {
-    const all = await this.sdk.token.v2.utxos.list({ partyId: this.party, includeLocked: true });
+  async holdingsOf(
+    instrumentId: string,
+    includeLocked = false
+  ): Promise<{ contractId: string; locked: boolean; meta: Record<string, string> }[]> {
+    const all = await (await this.sdk()).token.v2.utxos.list({ partyId: this.party, includeLocked: true });
     const admin = await this.instrumentAdmin();
     const now = new Date();
     return all
@@ -166,18 +194,26 @@ export class DaWalletSdkHolder {
           h.interfaceViewValue.instrumentId.admin === admin && h.interfaceViewValue.instrumentId.id === instrumentId
       )
       .filter((h) => h.interfaceViewValue.account.owner === this.party)
-      .map((h) => ({ contractId: h.contractId, locked: TokenStandardService.isHoldingLocked(h, now) }))
+      .map((h) => ({
+        contractId: h.contractId,
+        locked: TokenStandardService.isHoldingLocked(h, now),
+        meta: { ...h.interfaceViewValue.meta.values },
+      }))
       .filter((h) => includeLocked || !h.locked);
   }
 
   async accept(instructionCid: string): Promise<Submitted> {
-    return this.submit(await this.sdk.token.v2.transfer.accept(instructionCid, [this.party], this.registryUrl));
+    return this.submit(
+      await (await this.sdk()).token.v2.transfer.accept(instructionCid, [this.party], this.registryUrl)
+    );
   }
 
   /** Accepts through CIP-0056 V1. */
   async acceptV1(instructionCid: string): Promise<Submitted> {
     return this.submit(
-      await this.sdk.token.v1.transfer.accept({ transferInstructionCid: instructionCid, registryUrl: this.registryUrl })
+      await (
+        await this.sdk()
+      ).token.v1.transfer.accept({ transferInstructionCid: instructionCid, registryUrl: this.registryUrl })
     );
   }
 
@@ -186,7 +222,7 @@ export class DaWalletSdkHolder {
    * `listInstruments`.
    */
   async prepareTransfer(instrumentId: string, receiver: string): Promise<Prepared> {
-    return this.sdk.token.v2.transfer.create({
+    return (await this.sdk()).token.v2.transfer.create({
       sender: this.party,
       recipient: receiver,
       amount: '1',
@@ -197,26 +233,67 @@ export class DaWalletSdkHolder {
 
   /**
    * Prepares a V2 transfer with the SDK's lower-level `createTransfer`, which also reaches unlisted items. With
-   * `prefetched`, the SDK uses that factory and context and does not call the registry's transfer factory.
+   * `prefetched`, the SDK uses that factory and context and does not call the registry's transfer factory. The receiver
+   * is a party's own account, or `BURN_ACCOUNT` to burn the item.
    */
   async prepareTransferDirect(
     instrumentId: string,
-    receiver: string,
-    prefetched?: PrefetchedFactory
+    receiver: string | Account,
+    prefetched?: PrefetchedFactory,
+    amount = '1'
   ): Promise<Prepared> {
     const admin = await this.instrumentAdmin();
     const account = (owner: string) => ({ owner, provider: null, id: '' });
     return this.service.v2.transfer.createTransfer(
       {
         sender: account(this.party),
-        receiver: account(receiver),
-        amount: '1',
+        receiver: typeof receiver === 'string' ? account(receiver) : receiver,
+        amount,
         instrumentAdmin: admin,
         instrumentId,
         actors: [this.party],
       },
       this.registryUrl,
       prefetched as Parameters<TokenStandardService['v2']['transfer']['createTransfer']>[2]
+    ) as Promise<Prepared>;
+  }
+
+  /**
+   * Prepares a V2 allocation that sends items to `receiver` in one settlement without a deadline, with the SDK's
+   * `createAllocation`. `executor` may settle it.
+   */
+  async prepareAllocation(
+    instrumentIds: string[],
+    inputUtxos: string[],
+    receiver: string,
+    executor: string,
+    settlementId: string
+  ): Promise<Prepared> {
+    const admin = await this.instrumentAdmin();
+    const meta = { values: {} };
+    return this.service.v2.allocation.createAllocation(
+      {
+        admin,
+        inputUtxos,
+        settlement: { executors: [executor], id: settlementId, cid: null, meta },
+        spec: {
+          admin,
+          authorizer: { owner: this.party, provider: null, id: '' },
+          transferLegSides: instrumentIds.map((instrumentId) => ({
+            transferLegId: instrumentId,
+            side: 'SenderSide',
+            otherside: { owner: receiver, provider: null, id: '' },
+            amount: '1',
+            instrumentId,
+            meta,
+          })),
+          settlementDeadline: null,
+          nextIterationFunding: null,
+          committed: false,
+          meta,
+        },
+      },
+      this.registryUrl
     ) as Promise<Prepared>;
   }
 
@@ -238,7 +315,9 @@ export class DaWalletSdkHolder {
   async submit(prepared: Prepared): Promise<Submitted> {
     const [command, disclosedContracts] = prepared;
     const wrapped = (command as { ExerciseCommand?: unknown }).ExerciseCommand ? command : { ExerciseCommand: command };
-    const result = await this.sdk.ledger.internal.submit({
+    const result = await (
+      await this.sdk()
+    ).ledger.internal.submit({
       commands: [wrapped] as never,
       actAs: [this.party],
       disclosedContracts: disclosedContracts as never,

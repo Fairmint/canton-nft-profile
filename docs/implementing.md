@@ -271,6 +271,9 @@ SKIPPED custody (CIP-0133 section 6, proposed amendment): it applies only to ite
 SKIPPED soulbound transfer (CIP-0133 section 5): the adapter names no transferFactory
 ```
 
+The [CI runs](https://github.com/Fairmint/canton-nft-profile/actions/workflows/ci.yml) of this
+repository show the same report for the reference, once for each configuration.
+
 To keep a check from being skipped unnoticed, compare the list in a test, as `test_example_report`
 does.
 

@@ -460,7 +460,13 @@ export async function runNftLife(options: LifeOptions): Promise<LifeReport> {
         },
       ],
     },
-    { ledgerApiUrl: options.ledgerApiUrl, auth: options.auth, verifier }
+    {
+      ledgerApiUrl: options.ledgerApiUrl,
+      auth: options.auth,
+      verifier,
+      // The verifier may pick a newer version than the one this run created the ticket with.
+      acceptedPackageIds: packages.slice(0, 1).map(({ packageId }) => packageId),
+    }
   );
   const verified = verification.items[0];
   if (!verification.passed || verified?.updateId === undefined) {

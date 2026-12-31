@@ -119,8 +119,10 @@ that a contract runs exactly this code.
 
 The two interface packages have a `fairmint-placeholder-` prefix until Splice, the project that
 maintains the token standard, publishes its own packages under the final names. The prefix keeps the
-two apart on a participant. An item issued on the placeholder package does not become an item of the
-final one: its registry issues it again.
+two apart on a participant. The `Nft` placeholder has the types and the choice of CIP-0133, section
+8; some of its comments are from an earlier draft of the CIP. An item's contract implements the
+interface packages that its template names. So an item on the placeholder does not show the final
+interface until its registry moves it to a template version that implements that one too.
 
 | Package | Version | Package id | SHA-256 of the DAR | SDK |
 | --- | --- | --- | --- | --- |

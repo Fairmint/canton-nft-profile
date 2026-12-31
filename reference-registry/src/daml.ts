@@ -55,7 +55,13 @@ const REFERENCE_MODULE = 'Nft.Profile.Reference';
 
 /** The templates the server reads, by entity name. */
 export type ReferenceTemplate =
-  'NftRules' | 'NftHolding' | 'NftTransferInstruction' | 'NftPreapproval' | 'NftAllocation' | 'NftAllocatedItem';
+  | 'NftRules'
+  | 'NftHolding'
+  | 'NftTransferInstruction'
+  | 'NftPreapproval'
+  | 'NftAllocation'
+  | 'NftAllocatedItem'
+  | 'NftRevokedLock';
 
 /** The Daml package and module that hold the templates. A renamed copy of the reference package has its own. */
 export interface TemplateNames {
